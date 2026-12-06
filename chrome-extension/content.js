@@ -1,0 +1,983 @@
+'use strict';
+
+(() => {
+  const BRIDGE_VER = '2.2.8';
+  if (typeof window.__GEMINI_BRIDGE_V2_CLEANUP__ === 'function') {
+    try {
+      window.__GEMINI_BRIDGE_V2_CLEANUP__();
+    } catch {
+      // Ignore cleanup errors from older version
+    }
+  }
+  window.__GEMINI_BRIDGE_V2_LOADED__ = BRIDGE_VER;
+
+  let busy = false;
+  let stopped = false;
+  let boundState = false;
+  let pillEl = null;
+  let lastAutoRecoveredSig = '';
+  let lastCollapseSig = '';
+
+  const LAST_SUBMITTED_SIG_KEY = 'gemini_bridge_v2_last_submitted_reply_sig';
+
+  function computeReplySig(text) {
+    const s = String(text || '').trim();
+    if (!s) return '';
+    return `${s.length}:${s.slice(0, 64)}:${s.slice(-64)}`;
+  }
+
+  function loadLastSubmittedReplySig() {
+    try {
+      return sessionStorage.getItem(LAST_SUBMITTED_SIG_KEY) || '';
+    } catch {
+      return '';
+    }
+  }
+
+  let lastSubmittedReplySig = loadLastSubmittedReplySig();
+
+  function rememberSubmittedReply(text) {
+    const sig = computeReplySig(text);
+    if (!sig) return;
+    lastSubmittedReplySig = sig;
+    try {
+      sessionStorage.setItem(LAST_SUBMITTED_SIG_KEY, sig);
+    } catch {
+      // Ignore sessionStorage restrictions
+    }
+  }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const SKIP_TAGS = new Set([
+    'script',
+    'style',
+    'button',
+    'svg',
+    'mat-icon',
+    'model-thoughts',
+    'tts-control',
+    'message-actions',
+    'sources-carousel',
+    'feedback-buttons',
+  ]);
+
+  const SKIP_CLASS_RE =
+    /\b(?:thoughts?-container|thought-panel|thought-content|code-block-decoration|response-footer|buttons-container|action-buttons|model-thoughts|gemini-bridge-collapse-bar)\b/i;
+
+  function getUiAlertText() {
+    // ONLY scan real UI dialogs/snackbars/banners — NEVER scan model-response code/text!
+    const alertSelectors = [
+      '[role="alert"]',
+      '[role="alertdialog"]',
+      '.cdk-overlay-container mat-dialog-container',
+      '.cdk-overlay-container .mat-mdc-snack-bar-container',
+      'snack-bar-container',
+      '.error-banner',
+      '.limit-banner',
+      'input-area-v2 .error-message',
+      'bard-error-message',
+    ];
+    const parts = [];
+    for (const sel of alertSelectors) {
+      const nodes = document.querySelectorAll(sel);
+      for (const n of nodes) {
+        if (!n || n.offsetParent === null) continue;
+        if (n.closest('model-response, message-content, pre, code')) continue;
+        const txt = (n.innerText || '').trim();
+        if (txt) parts.push(txt);
+      }
+    }
+    return parts.join('\n');
+  }
+
+  function detectBlockers() {
+    const href = location.href || '';
+    if (href.includes('accounts.google.com') || href.includes('/signin')) {
+      return { event: 'login_required', detail: 'Google 登录已失效，请重新登录 Gemini。' };
+    }
+    const captcha = document.querySelector(
+      'iframe[src*="recaptcha"], iframe[title*="reCAPTCHA"], #captcha-form, [aria-label*="Verify you are human"]'
+    );
+    if (captcha && captcha.offsetParent !== null) {
+      return { event: 'captcha_blocked', detail: '检测到人机验证，已暂停并交还人工处理。' };
+    }
+    const alertText = getUiAlertText();
+    if (!alertText) return null;
+    if (
+      /conversation is too long|context length|too long to continue|start a new chat|对话过长|已达到.*长度上限|请开始新对话/i.test(
+        alertText
+      )
+    ) {
+      return { event: 'context_overflow', detail: `检测到网页端上下文已满提示: ${alertText.slice(0, 120)}` };
+    }
+    if (/You've reached your limit|已达到.*上限|Something went wrong.*try again later/i.test(alertText)) {
+      return { event: 'rate_limited', detail: `检测到网页端限流提示: ${alertText.slice(0, 120)}` };
+    }
+    return null;
+  }
+
+  function findEditor() {
+    const selectors = [
+      'rich-textarea .ql-editor[contenteditable="true"]',
+      'div.ql-editor[contenteditable="true"]',
+      'div[contenteditable="true"][role="textbox"]',
+      'rich-textarea [contenteditable="true"]',
+      'textarea[aria-label]',
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el && el.offsetParent !== null) return el;
+    }
+    return null;
+  }
+
+  async function waitForEditor(maxWaitMs = 15000) {
+    const start = Date.now();
+    while (Date.now() - start < maxWaitMs) {
+      const ed = findEditor();
+      if (ed) return ed;
+      await sleep(300);
+    }
+    return null;
+  }
+
+  function findSendButton() {
+    const selectors = [
+      'button.send-button',
+      'button[aria-label*="发送"]',
+      'button[aria-label*="Send message"]',
+      'button[aria-label*="Send"]',
+      'button[data-test-id="send-button"]',
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el && el.offsetParent !== null) return el;
+    }
+    const icons = document.querySelectorAll('mat-icon, span.google-symbols');
+    for (const icon of icons) {
+      const txt = (icon.textContent || '').trim().toLowerCase();
+      if (txt === 'send') {
+        const btn = icon.closest('button');
+        if (btn && btn.offsetParent !== null) return btn;
+      }
+    }
+    return null;
+  }
+
+  function isGenerating() {
+    const stopSelectors = [
+      'button[aria-label*="停止"]',
+      'button[aria-label*="Stop"]',
+      'button.stop',
+      '[data-test-id="stop-button"]',
+      '.stop-icon',
+    ];
+    for (const sel of stopSelectors) {
+      const el = document.querySelector(sel);
+      if (el && el.offsetParent !== null) return true;
+    }
+    const spinners = document.querySelectorAll(
+      'model-response mat-progress-bar, model-response .loading, .response-streaming, .thinking-indicator'
+    );
+    for (const sp of spinners) {
+      if (sp.offsetParent !== null) return true;
+    }
+    return false;
+  }
+
+  function getResponseContainers() {
+    const primary = Array.from(document.querySelectorAll('model-response'));
+    if (primary.length > 0) return primary;
+    const secondary = Array.from(document.querySelectorAll('message-content'));
+    if (secondary.length > 0) return secondary;
+    return Array.from(document.querySelectorAll('[data-message-author-role="model"]'));
+  }
+
+  function nodeToMarkdown(node) {
+    if (!node) return '';
+    if (node.nodeType === Node.TEXT_NODE) {
+      return node.nodeValue || '';
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) {
+      return '';
+    }
+    const tag = node.tagName.toLowerCase();
+    if (SKIP_TAGS.has(tag)) return '';
+    if (typeof node.className === 'string' && SKIP_CLASS_RE.test(node.className)) {
+      return '';
+    }
+    if (node.getAttribute && node.getAttribute('data-test-id') === 'thoughts-content') {
+      return '';
+    }
+    if (tag === 'br') return '\n';
+
+    if (tag === 'pre') {
+      const codeEl = node.querySelector('code');
+      const rawCode = (codeEl ? codeEl.textContent : node.textContent) || '';
+      let lang = '';
+      if (codeEl && codeEl.className) {
+        const m = codeEl.className.match(/language-([a-zA-Z0-9_+-]+)/);
+        if (m) lang = m[1];
+      }
+      if (!lang) {
+        const wrapper = node.closest('code-block, .code-block');
+        const headerSpan = wrapper && wrapper.querySelector('.code-block-decoration span');
+        if (headerSpan) {
+          const candidate = (headerSpan.textContent || '').trim().toLowerCase();
+          if (/^[a-z0-9_+-]{1,20}$/.test(candidate)) lang = candidate;
+        }
+      }
+      return `\n\`\`\`${lang}\n${rawCode.replace(/\n$/, '')}\n\`\`\`\n\n`;
+    }
+
+    if (tag === 'code') {
+      if (node.closest('pre')) return node.textContent || '';
+      return `\`${node.textContent || ''}\``;
+    }
+
+    const childrenText = Array.from(node.childNodes).map(nodeToMarkdown).join('');
+
+    if (/^h[1-6]$/.test(tag)) {
+      const level = Number(tag[1]);
+      return `\n${'#'.repeat(level)} ${childrenText.trim()}\n\n`;
+    }
+    if (tag === 'p') {
+      return `${childrenText.trim()}\n\n`;
+    }
+    if (tag === 'li') {
+      return `- ${childrenText.trim()}\n`;
+    }
+    if (tag === 'ul' || tag === 'ol') {
+      return `\n${childrenText}\n`;
+    }
+    if (tag === 'div' || tag === 'section' || tag === 'article' || tag === 'tr') {
+      return `${childrenText}\n`;
+    }
+    if (tag === 'td' || tag === 'th') {
+      return `${childrenText.trim()} | `;
+    }
+    return childrenText;
+  }
+
+  function extractResponseMarkdown(container) {
+    if (!container) return '';
+    const contentRoot =
+      container.querySelector('.markdown-main-panel, message-content .markdown, .markdown, .model-response-text, message-content') ||
+      container;
+    const md = nodeToMarkdown(contentRoot)
+      .replace(/\r\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    return md || (contentRoot.innerText || '').trim();
+  }
+
+  function base64ToFile(att) {
+    const binary = atob(att.content_b64);
+    const len = binary.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new File([bytes], att.name, { type: att.mime || 'application/octet-stream' });
+  }
+
+  function queryFileInputDeep(root = document) {
+    const direct = root.querySelector('input[type="file"]');
+    if (direct) return direct;
+    const all = root.querySelectorAll('*');
+    for (const el of all) {
+      if (el.shadowRoot) {
+        const found = queryFileInputDeep(el.shadowRoot);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  function getInputAreaRoot(editor) {
+    return (
+      (editor &&
+        editor.closest(
+          'input-area-v2, input-container, .input-area-container, .bottom-container, .input-box, fieldset, form'
+        )) ||
+      (editor && editor.parentElement && editor.parentElement.parentElement && editor.parentElement.parentElement.parentElement) ||
+      document.body
+    );
+  }
+
+  function hasAttachmentMounted(attachments, editor, baseChips, allowSpinner = true) {
+    const expectedCount = (attachments && attachments.length) || 0;
+    if (expectedCount === 0) return true;
+    const currentChips = countAttachmentChips();
+    if (currentChips >= baseChips + expectedCount) return true;
+    if (allowSpinner) {
+      const uploading = document.querySelector(
+        'uploader-file-preview mat-progress-spinner, .file-upload-progress, [aria-label*="Uploading"], [aria-label*="上传中"]'
+      );
+      if (uploading && uploading.offsetParent !== null) {
+        return true;
+      }
+    }
+    const area = getInputAreaRoot(editor);
+    const areaText = ((area && area.innerText) || '').toLowerCase();
+    // Also inspect sibling preview containers directly above the editor
+    const parentText = ((area && area.parentElement && area.parentElement.innerText) || '').toLowerCase();
+    const combinedText = `${areaText}\n${parentText}`;
+    return attachments.every((att) => {
+      const full = (att.name || '').toLowerCase();
+      if (full && combinedText.includes(full)) return true;
+      const stem = full.replace(/\.[^.]+$/, '');
+      const head = stem.slice(0, Math.min(8, stem.length));
+      const tail = stem.slice(-Math.min(6, stem.length));
+      return Boolean(head && combinedText.includes(head) && (!tail || combinedText.includes(tail)));
+    });
+  }
+
+  function countAttachmentChips() {
+    const selectors = [
+      'uploader-file-preview',
+      'file-preview-chip',
+      'file-preview',
+      '[class*="file-preview"]',
+      '[class*="attachment-preview"]',
+      '[data-test-id*="file-preview"]',
+      '[data-test-id*="attachment"]',
+      'input-area-v2 button[aria-label*="移除"]',
+      'input-area-v2 button[aria-label*="删除"]',
+      'input-area-v2 button[aria-label*="Remove"]',
+      'input-container button[aria-label*="移除"]',
+      'input-container button[aria-label*="Remove"]',
+    ];
+    let maxCount = 0;
+    for (const sel of selectors) {
+      const n = document.querySelectorAll(sel).length;
+      if (n > maxCount) maxCount = n;
+    }
+    return maxCount;
+  }
+
+  async function waitForAttachmentMounted(attachments, editor, baseChips, waitMs = 2000) {
+    const start = Date.now();
+    while (Date.now() - start < waitMs) {
+      if (hasAttachmentMounted(attachments, editor, baseChips)) return true;
+      await sleep(200);
+    }
+    return false;
+  }
+
+  async function attachFiles(attachments, editor) {
+    if (!attachments || attachments.length === 0) return;
+
+    // If retry runs on a tab that already has ALL exact target attachment cards mounted, avoid duplicating them
+    const baseChips = countAttachmentChips();
+    if (hasAttachmentMounted(attachments, editor, baseChips + 999, false)) {
+      await sleep(300);
+      return;
+    }
+
+    const dt = new DataTransfer();
+    for (const att of attachments) {
+      dt.items.add(base64ToFile(att));
+    }
+
+    let attached = false;
+
+    // Strategy 1: Paste directly onto editor
+    if (editor) {
+      editor.focus();
+      try {
+        editor.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+        attached = await waitForAttachmentMounted(attachments, editor, baseChips, 1600);
+      } catch (err) {
+        console.warn('[Bridge] paste upload fallback:', err);
+      }
+    }
+
+    // Strategy 2: Drag-and-drop onto input container
+    if (!attached && editor) {
+      const target = getInputAreaRoot(editor);
+      try {
+        for (const evtName of ['dragenter', 'dragover', 'drop']) {
+          target.dispatchEvent(new DragEvent(evtName, { bubbles: true, cancelable: true, dataTransfer: dt }));
+        }
+        attached = await waitForAttachmentMounted(attachments, editor, baseChips, 1800);
+      } catch (err) {
+        console.warn('[Bridge] drop upload fallback:', err);
+      }
+    }
+
+    // Strategy 3: Hidden or dynamic <input type="file">
+    if (!attached) {
+      const fileInput = queryFileInputDeep(document);
+      if (fileInput) {
+        try {
+          fileInput.files = dt.files;
+          fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+          fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+          attached = await waitForAttachmentMounted(attachments, editor, baseChips, 2200);
+        } catch (err) {
+          console.warn('[Bridge] fileInput upload fallback:', err);
+        }
+      }
+    }
+
+    if (!attached) {
+      throw {
+        event: 'attachment_failed',
+        detail: `附件 (${attachments.map((a) => a.name).join(', ')}) 未能在 Gemini 输入区挂载成功，已中止发信防误判。`,
+      };
+    }
+
+    // Wait for upload progress spinners to finish
+    const maxWait = 25000;
+    const started = Date.now();
+    await sleep(600);
+    while (Date.now() - started < maxWait) {
+      const uploading = document.querySelector(
+        'uploader-file-preview mat-progress-spinner, .file-upload-progress, [aria-label*="Uploading"], [aria-label*="上传中"]'
+      );
+      if (!uploading) break;
+      await sleep(350);
+    }
+    await sleep(400);
+  }
+
+  async function setPromptText(editor, prompt) {
+    editor.focus();
+    if (editor.tagName.toLowerCase() === 'textarea') {
+      editor.value = prompt;
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+      return;
+    }
+
+    // Clear existing editor contents cleanly
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.execCommand('delete', false, null);
+
+    // Construct explicit <p> blocks for reliable multi-line Quill input (never truncates newlines)
+    editor.textContent = '';
+    const lines = prompt.replace(/\r\n/g, '\n').split('\n');
+    const frag = document.createDocumentFragment();
+    for (const line of lines) {
+      const p = document.createElement('p');
+      if (line.length === 0) {
+        p.appendChild(document.createElement('br'));
+      } else {
+        p.textContent = line;
+      }
+      frag.appendChild(p);
+    }
+    editor.appendChild(frag);
+    editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: prompt }));
+
+    // Fallback to execCommand if Quill cleared DOM
+    if ((editor.innerText || '').trim().length < Math.min(prompt.trim().length, 16)) {
+      document.execCommand('insertText', false, prompt);
+    }
+    await sleep(300);
+  }
+
+  async function clickSend(editor) {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const start = Date.now();
+      let clicked = false;
+      while (Date.now() - start < 10000) {
+        const btn = findSendButton();
+        if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+          btn.click();
+          clicked = true;
+          break;
+        }
+        await sleep(250);
+      }
+      if (!clicked) {
+        editor.focus();
+        editor.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true })
+        );
+      }
+      await sleep(1200);
+      const stillHasText = ((editor.innerText || editor.value || '').trim().length > 0);
+      if (!stillHasText || isGenerating()) {
+        return true;
+      }
+      // Attachments may still be finalizing on a brand-new chat; retry send after short settle
+      await sleep(1500);
+    }
+    const finalStillHasText = ((editor.innerText || editor.value || '').trim().length > 0);
+    if (finalStillHasText && !isGenerating()) {
+      throw { event: 'dom_error', detail: '多次点击发送失败，文本仍滞留在输入框' };
+    }
+    return true;
+  }
+
+  async function waitForResponseComplete(prevCount, prevLastEl) {
+    const maxWaitMs = 8 * 60 * 1000;
+    const start = Date.now();
+    let targetEl = null;
+    let firstNodeDeadline = start + 180000;
+
+    while (Date.now() < firstNodeDeadline) {
+      const blocker = detectBlockers();
+      if (blocker) throw blocker;
+      if (isGenerating()) {
+        firstNodeDeadline = Math.max(firstNodeDeadline, Date.now() + 60000);
+      }
+      const list = getResponseContainers();
+      const candidate = list[list.length - 1];
+      if (candidate && (list.length > prevCount || candidate !== prevLastEl)) {
+        targetEl = candidate;
+        break;
+      }
+      await sleep(400);
+    }
+
+    if (!targetEl) {
+      throw { event: 'dom_error', detail: '发送后超时仍未检测到新的模型回复节点（请确认页面是否卡住）。' };
+    }
+
+    let lastText = '';
+    let stableSince = 0;
+    let lastBeat = Date.now();
+
+    while (Date.now() - start < maxWaitMs) {
+      const blocker = detectBlockers();
+      if (blocker) throw blocker;
+
+      if (Date.now() - lastBeat >= 15000) {
+        lastBeat = Date.now();
+        chrome.runtime.sendMessage({ type: 'JOB_HEARTBEAT' }).catch(() => {});
+      }
+
+      const list = getResponseContainers();
+      targetEl = list[list.length - 1] || targetEl;
+      const currentText = extractResponseMarkdown(targetEl);
+      const generating = isGenerating();
+
+      if (!generating && currentText.length > 0) {
+        if (currentText === lastText) {
+          if (!stableSince) stableSince = Date.now();
+          const hasEnd = currentText.includes('[[[BRIDGE_END]]]') || currentText.includes('<!-- BRIDGE_END -->');
+          const requiredStableMs = hasEnd ? 1400 : 2400;
+          if (Date.now() - stableSince >= requiredStableMs) {
+            return currentText;
+          }
+        } else {
+          lastText = currentText;
+          stableSince = 0;
+        }
+      } else {
+        lastText = currentText;
+        stableSince = 0;
+      }
+      await sleep(400);
+    }
+
+    throw { event: 'dom_error', detail: '等待网页端 Gemini 生成完成超时（>8分钟）。' };
+  }
+
+  async function runSingleTurn(prompt, attachments) {
+    const blocker = detectBlockers();
+    if (blocker) throw blocker;
+
+    const editor = await waitForEditor(15000);
+    if (!editor) {
+      throw { event: 'dom_error', detail: '未在当前页面找到 Gemini 输入框，请确认已打开对话页。' };
+    }
+
+    const existing = getResponseContainers();
+    const prevCount = existing.length;
+    const prevLastEl = existing[existing.length - 1] || null;
+    await attachFiles(attachments, editor);
+    await setPromptText(editor, prompt);
+    await clickSend(editor);
+    return waitForResponseComplete(prevCount, prevLastEl);
+  }
+
+  function ensureCollapseStyles() {
+    if (document.getElementById('gemini-bridge-collapse-css')) return;
+    const style = document.createElement('style');
+    style.id = 'gemini-bridge-collapse-css';
+    style.textContent = [
+      '.gb-compact-code { max-height: 42px !important; overflow: hidden !important; position: relative !important; cursor: pointer !important; opacity: 0.78; border: 1px dashed rgba(56,189,248,0.45) !important; border-radius: 8px !important; }',
+      '.gb-compact-code::after { content: "点击展开完整代码块 ▾"; position: absolute; right: 12px; top: 10px; padding: 2px 8px; border-radius: 999px; background: rgba(15,23,42,0.92); color: #38bdf8; font: 12px/1.2 system-ui,sans-serif; pointer-events: none; }',
+    ].join('\n');
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function collapseLongCodeBlocks(container) {
+    // Pure CSS max-height fold AFTER generation finishes — NEVER mutates Angular component children or uses display:none!
+    if (!container || isGenerating()) return;
+    ensureCollapseStyles();
+    requestAnimationFrame(() => {
+      const candidates = container.querySelectorAll('code-block, .code-block, pre');
+      for (const blk of candidates) {
+        if (blk.dataset.bridgeFoldBound === '1') continue;
+        const tag = blk.tagName.toLowerCase();
+        if (tag === 'pre' && blk.closest('code-block, .code-block')) continue;
+        if (blk.classList.contains('code-block') && blk.closest('code-block')) continue;
+
+        const codeEl = blk.querySelector('pre code, pre') || blk;
+        const text = (codeEl.textContent || '').trim();
+        const lineCount = text ? text.split('\n').length : 0;
+        if (lineCount < 25) continue;
+
+        blk.dataset.bridgeFoldBound = '1';
+        blk.classList.add('gb-compact-code');
+        blk.addEventListener('click', () => {
+          blk.classList.toggle('gb-compact-code');
+        });
+      }
+    });
+  }
+
+  function collapseAllResponses(force = false) {
+    if (!boundState || isGenerating()) return;
+    const list = getResponseContainers();
+    const last = list.length ? list[list.length - 1] : null;
+    const lastLen = last ? (last.textContent || '').length : 0;
+    const sig = `${list.length}:${lastLen}`;
+    if (!force && sig === lastCollapseSig) return;
+    lastCollapseSig = sig;
+    for (const c of list) {
+      collapseLongCodeBlocks(c);
+    }
+  }
+
+  async function executeJob(job) {
+    if (busy) {
+      return { ok: false, busy: true, handled: false, error: 'Tab is already executing a job' };
+    }
+    busy = true;
+    renderPill('RUNNING', job.new_chat ? '换窗续跑中...' : `发送作业 ${job.job_id}...`);
+
+    try {
+      let replyMarkdown = await runSingleTurn(job.prompt, job.attachments || []);
+      let isContinuation = false;
+      const maxSteps = 8;
+      let settled = false;
+
+      for (let step = 0; step < maxSteps; step += 1) {
+        const currentSig = computeReplySig(replyMarkdown);
+        const prevSig = lastSubmittedReplySig || loadLastSubmittedReplySig();
+        if (!isContinuation && currentSig && prevSig && currentSig === prevSig) {
+          throw {
+            event: 'dom_error',
+            detail: '检测到页面最新回复与上一轮已提交回复完全一致，已拦截旧回复防污染。',
+          };
+        }
+        const list = getResponseContainers();
+        if (list.length) collapseLongCodeBlocks(list[list.length - 1]);
+        renderPill('SYNCING', `回传回复 (${replyMarkdown.length} chars)...`);
+        const res = await chrome.runtime.sendMessage({
+          type: 'JOB_REPLY',
+          jobId: job.job_id,
+          replyMarkdown,
+          isContinuation,
+        });
+        if (res && res.ok) {
+          rememberSubmittedReply(replyMarkdown);
+        }
+        if (res && res.action === 'continue' && res.prompt) {
+          if (step >= maxSteps - 1) {
+            throw {
+              event: 'dom_error',
+              detail: `自动续传达到扩展端上限 (${maxSteps}) 仍未闭合协议块。`,
+            };
+          }
+          renderPill('CONTINUING', '检测到截断，自动续接...');
+          isContinuation = true;
+          replyMarkdown = await runSingleTurn(res.prompt, []);
+          continue;
+        }
+        if (res && !res.ok && res.error) {
+          throw { event: 'dom_error', detail: `回传守护进程失败: ${res.error}` };
+        }
+        settled = true;
+        break;
+      }
+      if (!settled) {
+        throw { event: 'dom_error', detail: '续传循环未能正常收口，已中止并释放任务。' };
+      }
+      renderPill('BOUND', '等待下一轮指令');
+      return { ok: true };
+    } catch (err) {
+      const event = (err && err.event) || 'dom_error';
+      const detail = (err && (err.detail || err.message)) || String(err);
+      renderPill('PAUSED', detail);
+      await chrome.runtime.sendMessage({ type: 'JOB_ERROR', event, detail });
+      return { ok: false, handled: true, error: detail };
+    } finally {
+      busy = false;
+    }
+  }
+
+  function grabLatestReply() {
+    const list = getResponseContainers();
+    if (!list.length) {
+      return { ok: false, error: '当前页面没有检测到模型回复' };
+    }
+    const last = list[list.length - 1];
+    const md = extractResponseMarkdown(last);
+    if (!md) {
+      return { ok: false, error: '最新模型回复为空' };
+    }
+    collapseLongCodeBlocks(last);
+    return { ok: true, replyMarkdown: md };
+  }
+
+  // ── Subtle floating status pill on bound Gemini tab ───────────────────────
+
+  function removeAllPillsExcept(keepEl = null) {
+    const all = document.querySelectorAll('#gemini-bridge-v2-pill, [data-gemini-bridge-pill="1"]');
+    for (const node of all) {
+      if (node !== keepEl && node.parentNode) {
+        node.parentNode.removeChild(node);
+      }
+    }
+  }
+
+  function ensurePill() {
+    if (pillEl && document.body.contains(pillEl)) {
+      removeAllPillsExcept(pillEl);
+      return pillEl;
+    }
+    removeAllPillsExcept(null);
+    pillEl = document.createElement('div');
+    pillEl.id = 'gemini-bridge-v2-pill';
+    pillEl.dataset.geminiBridgePill = '1';
+    pillEl.style.cssText = [
+      'position:fixed',
+      'right:16px',
+      'bottom:16px',
+      'z-index:999999',
+      'display:none',
+      'align-items:center',
+      'gap:8px',
+      'max-width:min(420px, calc(100vw - 32px))',
+      'padding:6px 12px',
+      'border-radius:999px',
+      'background:rgba(15,23,42,0.92)',
+      'color:#e2e8f0',
+      'border:1px solid rgba(56,189,248,0.45)',
+      'font:12px/1.2 system-ui,-apple-system,sans-serif',
+      'box-shadow:0 6px 20px rgba(0,0,0,0.35)',
+      'backdrop-filter:blur(6px)',
+    ].join(';');
+
+    const dot = document.createElement('span');
+    dot.dataset.role = 'dot';
+    dot.style.cssText = 'width:8px;height:8px;flex:0 0 8px;border-radius:50%;background:#10b981;display:inline-block;';
+
+    const label = document.createElement('span');
+    label.dataset.role = 'label';
+    label.textContent = 'Bridge 就绪';
+    label.style.cssText = 'flex:1 1 auto;min-width:0;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+
+    const grabBtn = document.createElement('button');
+    grabBtn.textContent = '采单';
+    grabBtn.title = '抓取当前页最新一条模型回复并派发给本地 AGY/DSH';
+    grabBtn.style.cssText = [
+      'margin-left:2px',
+      'padding:2px 8px',
+      'border-radius:999px',
+      'border:none',
+      'background:#2563eb',
+      'color:#fff',
+      'font-size:11px',
+      'cursor:pointer',
+    ].join(';');
+    grabBtn.addEventListener('click', async () => {
+      try {
+        const grabbed = grabLatestReply();
+        if (!grabbed.ok) {
+          renderPill('PAUSED', grabbed.error);
+          return;
+        }
+        renderPill('SYNCING', '正在派发最新回复...');
+        const res = await chrome.runtime.sendMessage({
+          type: 'JOB_REPLY',
+          jobId: `manual-${Date.now()}`,
+          replyMarkdown: grabbed.replyMarkdown,
+          manualGrab: true,
+        });
+        if (res && res.ok) {
+          rememberSubmittedReply(grabbed.replyMarkdown);
+        }
+        renderPill(res && res.ok ? 'BOUND' : 'PAUSED', (res && res.action) || (res && res.error) || '已采单');
+      } catch (err) {
+        renderPill('PAUSED', `采单失败: ${err.message || err}`);
+      }
+    });
+
+    const stopBtn = document.createElement('button');
+    stopBtn.textContent = '急停';
+    stopBtn.style.cssText = [
+      'padding:2px 8px',
+      'border-radius:999px',
+      'border:none',
+      'background:#ef4444',
+      'color:#fff',
+      'font-size:11px',
+      'cursor:pointer',
+    ].join(';');
+    stopBtn.addEventListener('click', async () => {
+      await chrome.runtime.sendMessage({ type: 'CONTENT_EMERGENCY_STOP' });
+      renderPill('STOPPED', '已触发急停');
+    });
+
+    pillEl.append(dot, label, grabBtn, stopBtn);
+    document.body.appendChild(pillEl);
+    return pillEl;
+  }
+
+  function localizePillText(raw) {
+    const map = {
+      git_push: '推送远程代码',
+      git_force_reset: '强制重置Git',
+      recursive_delete: '批量删除文件',
+      remote_pipe_exec: '远程脚本执行',
+      sensitive_env_or_key: '涉及.env/密钥',
+      system_dir_mutation: '修改系统目录',
+      max_rounds_reached: '已达轮次上限',
+      PAUSED_HUMAN: '等待人工拍板',
+      STOPPED: '已急停',
+    };
+    let s = String(raw || '');
+    for (const [k, v] of Object.entries(map)) {
+      s = s.replaceAll(k, v);
+    }
+    return s;
+  }
+
+  function renderPill(state, text) {
+    requestAnimationFrame(() => {
+      const el = ensurePill();
+      el.style.display = boundState ? 'flex' : 'none';
+      const dot = el.querySelector('[data-role="dot"]');
+      const label = el.querySelector('[data-role="label"]');
+      const colors = {
+        BOUND: '#10b981',
+        RUNNING: '#3b82f6',
+        SYNCING: '#06b6d4',
+        CONTINUING: '#8b5cf6',
+        PAUSED: '#f59e0b',
+        STOPPED: '#ef4444',
+      };
+      if (dot) dot.style.background = colors[state] || '#94a3b8';
+      const cleanText = localizePillText(text);
+      if (label) {
+        label.textContent = `Bridge · ${cleanText}`;
+        label.title = `Bridge · ${cleanText}`;
+      }
+    });
+  }
+
+  const onRuntimeMessage = (message, _sender, sendResponse) => {
+    if (stopped) return false;
+    if (message && message.type === 'BRIDGE_PING') {
+      sendResponse({ ok: true, busy, version: BRIDGE_VER });
+      return false;
+    }
+    if (message && message.type === 'GRAB_LATEST_REPLY') {
+      sendResponse(grabLatestReply());
+      return false;
+    }
+    if (message && message.type === 'EXECUTE_JOB') {
+      if (busy) {
+        sendResponse({ ok: false, busy: true, handled: false, error: 'Tab is already executing a job' });
+        return false;
+      }
+      // Fire-and-ack immediately so MV3 Service Worker 30s idle never drops the channel
+      sendResponse({ ok: true, accepted: true });
+      executeJob(message.job).catch(() => {});
+      return false;
+    }
+    return false;
+  };
+
+  chrome.runtime.onMessage.addListener(onRuntimeMessage);
+
+  window.__GEMINI_BRIDGE_V2_CLEANUP__ = () => {
+    stopped = true;
+    try {
+      chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+    } catch {
+      // Ignore
+    }
+    removeAllPillsExcept(null);
+    pillEl = null;
+  };
+
+  async function tickLoop() {
+    while (!stopped) {
+      if (!busy) {
+        try {
+          const resp = await chrome.runtime.sendMessage({ type: 'CONTENT_POLL_TICK' });
+          if (resp && resp.ok) {
+            boundState = Boolean(resp.isBound);
+            const st = resp.daemonStatus && resp.daemonStatus.status;
+            if (boundState) {
+              collapseAllResponses();
+              if (!resp.enabled) {
+                renderPill('PAUSED', '已关闭自动中继');
+              } else if (st === 'PAUSED_HUMAN' || st === 'STOPPED') {
+                renderPill('PAUSED', (resp.daemonStatus && resp.daemonStatus.pause_reason) || st);
+              } else if (st === 'EXECUTING') {
+                renderPill('RUNNING', '本地 AGY/DSH 执行中...');
+              } else if (st === 'WAITING_WEB') {
+                renderPill('RUNNING', '等待网页端...');
+                // Self-healing watchdog: if extension reloaded mid-flight (so !busy) and Gemini already finished with BRIDGE_END, auto-collect!
+                const activeJob = resp.daemonStatus && resp.daemonStatus.active_job;
+                const dispatchedTs = (activeJob && activeJob.dispatched_ts) || 0;
+                if (activeJob && activeJob.job_id && dispatchedTs && Date.now() / 1000 - dispatchedTs >= 12 && !isGenerating()) {
+                  const grabbed = grabLatestReply();
+                  if (
+                    grabbed.ok &&
+                    (grabbed.replyMarkdown.includes('[[[BRIDGE_END]]]') || grabbed.replyMarkdown.includes('<!-- BRIDGE_END -->'))
+                  ) {
+                    const replySig = computeReplySig(grabbed.replyMarkdown);
+                    const prevSubmittedSig = lastSubmittedReplySig || loadLastSubmittedReplySig();
+                    if (!replySig || replySig !== prevSubmittedSig) {
+                      const sig = `${activeJob.job_id}:${replySig}`;
+                      if (sig !== lastAutoRecoveredSig) {
+                        lastAutoRecoveredSig = sig;
+                        renderPill('SYNCING', '自愈补采回复中...');
+                        const recoverRes = await chrome.runtime.sendMessage({
+                          type: 'JOB_REPLY',
+                          jobId: activeJob.job_id,
+                          replyMarkdown: grabbed.replyMarkdown,
+                          isContinuation: false,
+                        });
+                        if (recoverRes && recoverRes.ok) {
+                          rememberSubmittedReply(grabbed.replyMarkdown);
+                        }
+                      }
+                    }
+                  }
+                }
+              } else {
+                const ds = resp.daemonStatus;
+                const rd = ds ? `${ds.current_round}/${ds.max_rounds}` : '0/5';
+                const ctx = ds ? ` · ctx ${Math.round((ds.session_est_tokens || 0) / 1000)}k` : '';
+                renderPill('BOUND', `在线 (${rd}${ctx})`);
+              }
+            } else {
+              renderPill('BOUND', '');
+            }
+          }
+        } catch {
+          // Extension reloaded or SW temporarily unavailable
+        }
+      }
+      await sleep(2500);
+    }
+  }
+
+  tickLoop();
+})();

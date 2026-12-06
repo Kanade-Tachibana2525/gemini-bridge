@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.log
+*.tmp
+.env
+.env.*
+bridge_config.json
+bridge_state.json
+daemon.pid
+user_path_backup.txt
+.DS_Store
+Thumbs.db

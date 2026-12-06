@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Gemini Bridge v2</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="hdr">
+      <div class="title-wrap">
+        <span id="statusDot" class="dot dot-gray"></span>
+        <h1>Gemini Bridge v2</h1>
+      </div>
+      <label class="switch" title="启用或关闭自动中继">
+        <input type="checkbox" id="enabledToggle" checked />
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <section class="card">
+      <div class="row">
+        <span class="muted">守护状态</span>
+        <strong id="daemonStateText">未连接</strong>
+      </div>
+      <div class="row">
+        <span class="muted">闭环轮次 / 默认端</span>
+        <span id="roundText">-</span>
+      </div>
+      <div class="row">
+        <span class="muted">会话上下文水位</span>
+        <span id="contextText">-</span>
+      </div>
+      <div class="row">
+        <span class="muted">队列 / 收件箱</span>
+        <span id="queueText">-</span>
+      </div>
+      <div class="row" style="margin-top:6px;">
+        <span class="muted" id="uiModeLabel">AGY IDE 可视化模式（关=后台静默）</span>
+        <label class="switch" title="开启后在 Antigravity 左侧边栏自动新建可见对话实时围观执行过程">
+          <input type="checkbox" id="uiModeToggle" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div id="pauseReasonBox" class="alert hidden"></div>
+    </section>
+
+    <section id="approvalCard" class="card card-warn hidden">
+      <div class="card-title">高危任务待拍板</div>
+      <div id="approvalInfo" class="small"></div>
+      <div class="btn-row">
+        <button id="approveBtn" class="btn btn-primary">放行执行</button>
+        <button id="rejectBtn" class="btn btn-danger">驳回归档</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">绑定目标 Gemini 标签页</div>
+      <div id="boundTabText" class="small muted">尚未绑定标签页</div>
+      <div class="btn-row">
+        <button id="bindTabBtn" class="btn btn-primary">绑定当前页</button>
+        <button id="unbindTabBtn" class="btn btn-ghost">解绑</button>
+        <button id="testWebBtn" class="btn btn-ghost">连通测试</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">闭环控制</div>
+      <div class="btn-row">
+        <button id="grabBtn" class="btn btn-primary" title="抓取网页最新一条回复立刻发给本地执行">采单执行</button>
+        <button id="rolloverBtn" class="btn btn-ghost" title="压缩当前上下文并自动开新对话接力">换窗接力</button>
+      </div>
+      <div class="btn-row" style="margin-top:6px;">
+        <button id="pauseBtn" class="btn btn-ghost">暂停</button>
+        <button id="resumeBtn" class="btn btn-primary">恢复</button>
+        <button id="stopBtn" class="btn btn-danger">急停</button>
+      </div>
+      <div class="btn-row" style="margin-top:6px;">
+        <button id="resetRoundsBtn" class="btn btn-ghost" title="将自动闭环轮次计数器清零">重置轮次</button>
+        <button id="resetLocalBtn" class="btn btn-ghost" title="清空本地缓存会话绑定，下一轮新开对话">新本地会话</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">本机配对设置</div>
+      <label class="field">
+        <span>本地端点</span>
+        <input id="endpointInput" type="text" placeholder="http://127.0.0.1:18765" />
+      </label>
+      <label class="field">
+        <span>Gem 首页 URL（换窗接力时自动打开）</span>
+        <input id="gemUrlInput" type="text" placeholder="https://gemini.google.com/gem/..." />
+      </label>
+      <label class="field">
+        <span>配对 Token（运行 start_bridge.ps1 获取）</span>
+        <input id="tokenInput" type="password" placeholder="粘贴 PAIR_TOKEN" />
+      </label>
+      <div class="btn-row">
+        <button id="saveCfgBtn" class="btn btn-primary">保存并重连</button>
+        <button id="refreshBtn" class="btn btn-ghost">刷新</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">最近事件</div>
+      <ul id="eventList" class="events"></ul>
+    </section>
+
+    <div id="toast" class="toast hidden"></div>
+    <script src="popup.js"></script>
+  </body>
+</html>
