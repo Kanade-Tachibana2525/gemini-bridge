@@ -318,12 +318,12 @@ forbidden:
 
                 # 1) Verify transcript.jsonl net token estimation ignores pre-compact history
                 fake_app_data = td_path / "appdata"
-                tdir = fake_app_data / "brain" / "conv-a1" / ".system_generated" / "logs"
+                tdir = fake_app_data / "brain" / "conv-worker-w1" / ".system_generated" / "logs"
                 tdir.mkdir(parents=True)
                 old_chunk = "A" * 50000
                 new_chunk = "<CONTEXT_SUMMARY>\n" + ("B" * 3500)
                 (tdir / "transcript.jsonl").write_text(old_chunk + "\n" + new_chunk, encoding="utf-8")
-                est = bc.estimate_ide_context_tokens("conv-a1", app_data_dir=fake_app_data)
+                est = bc.estimate_ide_context_tokens("conv-worker-w1", app_data_dir=fake_app_data)
                 self.assertTrue(est["found"])
                 self.assertGreater(est["total_bytes"], 50000)
                 self.assertLess(est["net_bytes"], 4000)
@@ -410,7 +410,7 @@ forbidden:
 
                     # `ide-claim` transitions to EXECUTING
                     cres = subprocess.run(
-                        [sys.executable, str(TOOLS_DIR / "bridge_ctl.py"), "--bus", str(bus), "ide-claim", "20261206-70", "--conversation-id", "conv-a1"],
+                        [sys.executable, str(TOOLS_DIR / "bridge_ctl.py"), "--bus", str(bus), "ide-claim", "20261206-70", "--conversation-id", "conv-worker-w1"],
                         capture_output=True,
                         text=True,
                         encoding="utf-8",
@@ -423,7 +423,7 @@ forbidden:
                     (work / "app.py").write_text("x = 2\n", encoding="utf-8")
                     (bus / "02-outbox_from_agy" / "20261206-70-receipt.md").write_text("- 状态: COMPLETED\n", encoding="utf-8")
                     sres1 = subprocess.run(
-                        [sys.executable, str(TOOLS_DIR / "bridge_ctl.py"), "--bus", str(bus), "ide-submit", "20261206-70", "--conversation-id", "conv-a1", "--est-tokens", "200"],
+                        [sys.executable, str(TOOLS_DIR / "bridge_ctl.py"), "--bus", str(bus), "ide-submit", "20261206-70", "--conversation-id", "conv-worker-w1", "--est-tokens", "200"],
                         capture_output=True,
                         text=True,
                         encoding="utf-8",
@@ -443,10 +443,10 @@ forbidden:
                     )
                     (bus / "01-inbox_from_gemini" / "20261206-71-ide-r2.md").write_text(task_md2, encoding="utf-8")
                     ctrl._process_inbox_once()
-                    ctrl.claim_ide_task("20261206-71", "conv-a1")
+                    ctrl.claim_ide_task("20261206-71", "conv-worker-w1")
                     (bus / "02-outbox_from_agy" / "20261206-71-receipt.md").write_text("- 状态: COMPLETED\n", encoding="utf-8")
                     sres2 = subprocess.run(
-                        [sys.executable, str(TOOLS_DIR / "bridge_ctl.py"), "--bus", str(bus), "ide-submit", "20261206-71", "--conversation-id", "conv-a1", "--est-tokens", "1500"],
+                        [sys.executable, str(TOOLS_DIR / "bridge_ctl.py"), "--bus", str(bus), "ide-submit", "20261206-71", "--conversation-id", "conv-worker-w1", "--est-tokens", "1500"],
                         capture_output=True,
                         text=True,
                         encoding="utf-8",
@@ -1084,11 +1084,11 @@ forbidden:
             self.assertTrue(log2.is_file(), "Expected daemon.log.2 to be retained after multiple rotations")
             self.assertLessEqual(log0.stat().st_size, 1024, "Active daemon.log size should remain bounded")
 
-    # Scenario 24: Extension 2.2.13 version/routing consistency & PowerShell AST syntax validation
+    # Scenario 24: Extension 2.2.15 version/routing consistency & PowerShell AST syntax validation
     def test_24_extension_version_routing_and_ps1_ast(self) -> None:
         mf = json.loads((EXT_DIR / "manifest.json").read_text(encoding="utf-8"))
         version = mf["version"]
-        self.assertEqual(version, "2.2.13")
+        self.assertEqual(version, "2.2.15")
 
         content_js = (EXT_DIR / "content.js").read_text(encoding="utf-8")
         bg_js = (EXT_DIR / "background.js").read_text(encoding="utf-8")

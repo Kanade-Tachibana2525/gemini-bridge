@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const BRIDGE_VER = '2.2.13';
+  const BRIDGE_VER = '2.2.15';
   if (typeof window.__GEMINI_BRIDGE_V2_CLEANUP__ === 'function') {
     try {
       window.__GEMINI_BRIDGE_V2_CLEANUP__();
@@ -332,6 +332,92 @@
     );
   }
 
+  function isInsideChatHistory(el) {
+    if (!el || !el.closest) return false;
+    // IMPORTANT: Do NOT include `chat-window-content` here — in Gemini Angular DOM,
+    // `chat-window-content` wraps BOTH the chat history AND the bottom `input-container`!
+    return Boolean(
+      el.closest('infinite-scroller, .chat-history, user-query, model-response, message-content')
+    );
+  }
+
+  function getComposerRoot(editor) {
+    // Prefer the outer composer container that wraps BOTH editor and attachment preview tray,
+    // while strictly staying outside chat history turns.
+    const candidates = [
+      editor && editor.closest('fieldset'),
+      editor && editor.closest('form'),
+      editor && editor.closest('input-container'),
+      editor && editor.closest('.input-area-container'),
+      editor && editor.closest('.bottom-container'),
+      editor && editor.closest('input-area-v2'),
+    ].filter(Boolean);
+
+    for (const c of candidates) {
+      if (!isInsideChatHistory(c) && !c.querySelector('user-query, model-response')) {
+        return c;
+      }
+    }
+    const base = getInputAreaRoot(editor);
+    if (base && !isInsideChatHistory(base)) return base;
+    return document.body;
+  }
+
+  function queryNonHistoryDeep(selector, root = document) {
+    const out = [];
+    const visit = (node) => {
+      if (!node) return;
+      if (node.nodeType === Node.ELEMENT_NODE && isInsideChatHistory(node)) return;
+      if (node.querySelectorAll) {
+        for (const el of node.querySelectorAll(selector)) {
+          if (!isInsideChatHistory(el)) out.push(el);
+        }
+        for (const el of node.querySelectorAll('*')) {
+          if (el.shadowRoot && !isInsideChatHistory(el)) visit(el.shadowRoot);
+        }
+      }
+    };
+    visit(root);
+    return out;
+  }
+
+  function isVisibleEl(el) {
+    if (!el) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+
+  function collectComposerText(editor) {
+    const roots = [getComposerRoot(editor), getInputAreaRoot(editor)];
+    // Also include any non-history uploader/preview containers anywhere in the bottom composer region
+    for (const el of queryNonHistoryDeep('uploader-file-preview, uploader-file-preview-container, [class*="file-preview"], [class*="attachment-preview"]')) {
+      roots.push(el);
+    }
+    const parts = [];
+    const seen = new Set();
+    const walk = (node) => {
+      if (!node || seen.has(node)) return;
+      seen.add(node);
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        if (isInsideChatHistory(node)) return;
+        for (const attr of ['aria-label', 'title', 'alt', 'data-tooltip', 'data-filename']) {
+          const v = node.getAttribute && node.getAttribute(attr);
+          if (v) parts.push(v);
+        }
+        if (node.shadowRoot) walk(node.shadowRoot);
+      }
+      if (node.innerText) parts.push(node.innerText);
+      else if (node.textContent && node.nodeType === Node.DOCUMENT_FRAGMENT_NODE) parts.push(node.textContent);
+      if (node.children) {
+        for (const ch of node.children) walk(ch);
+      }
+    };
+    for (const r of roots) walk(r);
+    return parts.join('\n').toLowerCase();
+  }
+
   function isSingleAttachmentVisible(att, combinedText) {
     const full = (att.name || '').toLowerCase();
     if (full && combinedText.includes(full)) return true;
@@ -340,66 +426,94 @@
     const ext = dotIdx > 0 ? full.slice(dotIdx) : '';
     const head5 = stem.slice(0, Math.min(5, stem.length));
     const tail4 = stem.slice(-Math.min(4, stem.length));
-    if (!head5 || !combinedText.includes(head5)) return false;
-    if (!tail4 || combinedText.includes(tail4)) return true;
-    if (ext && combinedText.includes(ext)) return true;
-    return combinedText.includes('...') || combinedText.includes('…');
+    if (head5 && combinedText.includes(head5)) {
+      if (!tail4 || combinedText.includes(tail4)) return true;
+      if (ext && combinedText.includes(ext)) return true;
+      if (combinedText.includes('...') || combinedText.includes('…')) return true;
+    }
+    if (stem.length >= 8) {
+      const mid = stem.slice(2, Math.min(stem.length - 1, 9));
+      if (mid.length >= 5 && combinedText.includes(mid)) return true;
+    }
+    return false;
+  }
+
+  function countAttachmentChips(editor) {
+    // Search outside chat history (`infinite-scroller` / `user-query` / `model-response`)
+    // so historical turns NEVER pollute counts, while composer preview trays outside `input-area-v2` ARE caught.
+    const root = getComposerRoot(editor);
+    const searchRoots = root && root !== document.body ? [root, document] : [document];
+
+    // 1. Most reliable: individual remove/cancel buttons on attachment chips outside chat history
+    const removeBtnSet = new Set();
+    const removeSelectors = [
+      'uploader-file-preview button',
+      'uploader-file-preview-container button',
+      'file-preview-chip button',
+      '[class*="file-preview"] button',
+      '[class*="attachment-preview"] button',
+      'input-container button[aria-label*="移除" i]',
+      'input-container button[aria-label*="删除" i]',
+      'input-container button[aria-label*="取消" i]',
+      'input-container button[aria-label*="remove" i]',
+      'input-container button[aria-label*="delete" i]',
+      'input-container button[aria-label*="cancel" i]',
+      'input-area-v2 button[aria-label*="移除" i]',
+      'input-area-v2 button[aria-label*="删除" i]',
+      'input-area-v2 button[aria-label*="remove" i]',
+      'input-area-v2 button[aria-label*="cancel" i]',
+    ];
+    for (const sel of removeSelectors) {
+      for (const btn of queryNonHistoryDeep(sel, document)) {
+        if (isVisibleEl(btn)) removeBtnSet.add(btn);
+      }
+    }
+    // Also count visible close/cancel icon buttons inside composerRoot
+    if (root && root !== document.body) {
+      for (const icon of queryNonHistoryDeep('mat-icon, span.google-symbols', root)) {
+        const t = (icon.textContent || '').trim().toLowerCase();
+        if (t === 'close' || t === 'cancel') {
+          const btn = icon.closest('button');
+          if (btn && isVisibleEl(btn)) removeBtnSet.add(btn);
+        }
+      }
+    }
+    let maxCount = removeBtnSet.size;
+
+    // 2. Individual preview card elements outside chat history
+    const itemSelectors = [
+      'uploader-file-preview',
+      'uploader-file-preview-container',
+      'file-preview-chip',
+      '[data-test-id*="file-preview"]',
+      '[class*="file-preview-item"]',
+      '[class*="preview-card"]',
+      '[class*="attachment-chip"]',
+      '[class*="file-chip"]',
+    ];
+    for (const sel of itemSelectors) {
+      const visible = queryNonHistoryDeep(sel, document).filter(isVisibleEl);
+      if (visible.length > maxCount) maxCount = visible.length;
+    }
+    return maxCount;
   }
 
   function hasAttachmentMounted(attachments, editor, baseChips, allowSpinner = true) {
     const expectedCount = (attachments && attachments.length) || 0;
     if (expectedCount === 0) return true;
-    const currentChips = countAttachmentChips();
+    const currentChips = countAttachmentChips(editor);
     if (currentChips >= baseChips + expectedCount) return true;
     if (allowSpinner) {
-      const uploading = document.querySelector(
-        'uploader-file-preview mat-progress-spinner, .file-upload-progress, [aria-label*="Uploading"], [aria-label*="上传中"]'
+      const spinners = queryNonHistoryDeep(
+        'uploader-file-preview mat-progress-spinner, input-container mat-progress-spinner, .file-upload-progress, [aria-label*="Uploading"], [aria-label*="上传中"]',
+        document
       );
-      if (uploading && uploading.offsetParent !== null) {
+      if (spinners.some(isVisibleEl)) {
         return true;
       }
     }
-    const area = getInputAreaRoot(editor);
-    const areaText = ((area && area.innerText) || '').toLowerCase();
-    const parentText = ((area && area.parentElement && area.parentElement.innerText) || '').toLowerCase();
-    const combinedText = `${areaText}\n${parentText}`;
+    const combinedText = collectComposerText(editor);
     return attachments.every((att) => isSingleAttachmentVisible(att, combinedText));
-  }
-
-  function countAttachmentChips() {
-    const selectors = [
-      'uploader-file-preview',
-      'file-preview-chip',
-      'file-preview',
-      '[class*="file-preview"]',
-      '[class*="attachment-preview"]',
-      '[data-test-id*="file-preview"]',
-      '[data-test-id*="attachment"]',
-      'input-area-v2 button[aria-label*="移除"]',
-      'input-area-v2 button[aria-label*="删除"]',
-      'input-area-v2 button[aria-label*="Remove"]',
-      'input-area-v2 button[aria-label*="Cancel"]',
-      'input-container button[aria-label*="移除"]',
-      'input-container button[aria-label*="Remove"]',
-    ];
-    let maxCount = 0;
-    for (const sel of selectors) {
-      const n = document.querySelectorAll(sel).length;
-      if (n > maxCount) maxCount = n;
-    }
-    const inputArea = document.querySelector('input-area-v2, .input-area-container');
-    if (inputArea) {
-      let closeBtns = 0;
-      for (const icon of inputArea.querySelectorAll('mat-icon, span.google-symbols')) {
-        const t = (icon.textContent || '').trim().toLowerCase();
-        if (t === 'close' || t === 'cancel') {
-          const btn = icon.closest('button');
-          if (btn && btn.offsetParent !== null) closeBtns += 1;
-        }
-      }
-      if (closeBtns > maxCount) maxCount = closeBtns;
-    }
-    return maxCount;
   }
 
   async function waitForAttachmentMounted(attachments, editor, baseChips, waitMs = 2000) {
@@ -415,7 +529,7 @@
     if (!attachments || attachments.length === 0) return;
 
     // If retry runs on a tab that already has ALL exact target attachment cards mounted, avoid duplicating them
-    const baseChips = countAttachmentChips();
+    const baseChips = countAttachmentChips(editor);
     if (hasAttachmentMounted(attachments, editor, baseChips + 999, false)) {
       await sleep(300);
       return;
@@ -439,21 +553,31 @@
       }
     }
 
-    // Strategy 2: Drag-and-drop onto input container
-    if (!attached && editor) {
-      const target = getInputAreaRoot(editor);
-      try {
-        for (const evtName of ['dragenter', 'dragover', 'drop']) {
-          target.dispatchEvent(new DragEvent(evtName, { bubbles: true, cancelable: true, dataTransfer: dt }));
+    // Check if Strategy 1 partially attached some files (e.g. Gemini paste only ingested files[0])
+    const afterPasteChips = countAttachmentChips(editor);
+    const partialAfterPaste = !attached && afterPasteChips > baseChips && attachments.length > 1;
+
+    // Strategy 2: Drag-and-drop onto input-area-v2 / dropzone (skip if Strategy 1 already partially mounted)
+    if (!attached && !partialAfterPaste && editor) {
+      const dropTargets = [
+        getInputAreaRoot(editor),
+        document.querySelector('xap-dropzone, [xapdropzone], input-container'),
+      ].filter((el, idx, arr) => el && arr.indexOf(el) === idx);
+      for (const target of dropTargets) {
+        try {
+          for (const evtName of ['dragenter', 'dragover', 'drop']) {
+            target.dispatchEvent(new DragEvent(evtName, { bubbles: true, cancelable: true, dataTransfer: dt }));
+          }
+          attached = await waitForAttachmentMounted(attachments, editor, baseChips, 1600);
+          if (attached) break;
+        } catch (err) {
+          console.warn('[Bridge] drop upload fallback:', err);
         }
-        attached = await waitForAttachmentMounted(attachments, editor, baseChips, 1800);
-      } catch (err) {
-        console.warn('[Bridge] drop upload fallback:', err);
       }
     }
 
     // Strategy 3: Hidden or dynamic <input type="file">
-    if (!attached) {
+    if (!attached && !partialAfterPaste) {
       const fileInput = queryFileInputDeep(document);
       if (fileInput) {
         try {
@@ -467,18 +591,21 @@
       }
     }
 
-    // Strategy 4: Multi-file per-item paste/drop fallback (some Gemini builds only ingest clipboardData.files[0] per event)
+    // Strategy 4: Multi-file per-item paste/drop fallback (handles builds where paste only takes files[0])
     if (!attached && attachments.length > 1 && editor) {
       const target = getInputAreaRoot(editor);
-      for (const att of attachments) {
-        const areaText = ((target && target.innerText) || '').toLowerCase();
-        const parentText = ((target && target.parentElement && target.parentElement.innerText) || '').toLowerCase();
-        if (isSingleAttachmentVisible(att, `${areaText}\n${parentText}`)) {
+      for (let i = 0; i < attachments.length; i++) {
+        const att = attachments[i];
+        const combinedText = collectComposerText(editor);
+        if (isSingleAttachmentVisible(att, combinedText)) {
+          continue;
+        }
+        if (partialAfterPaste && i === 0 && countAttachmentChips(editor) > baseChips) {
           continue;
         }
         const singleDt = new DataTransfer();
         singleDt.items.add(base64ToFile(att));
-        const curChips = countAttachmentChips();
+        const curChips = countAttachmentChips(editor);
         try {
           editor.focus();
           editor.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: singleDt }));
@@ -498,10 +625,17 @@
     }
 
     if (!attached) {
-      const diagArea = ((getInputAreaRoot(editor) && getInputAreaRoot(editor).innerText) || '').replace(/\s+/g, ' ').slice(0, 120);
+      const root = getComposerRoot(editor);
+      const rootTag = root ? root.tagName.toLowerCase() : 'none';
+      const diagText = collectComposerText(editor).replace(/\s+/g, ' ').slice(0, 140);
+      const previews = queryNonHistoryDeep('uploader-file-preview, [class*="file-preview"], [class*="preview"]', document)
+        .filter(isVisibleEl)
+        .slice(0, 4)
+        .map((e) => `${e.tagName.toLowerCase()}.${String(e.className || '').slice(0, 24)}`)
+        .join(',');
       throw {
         event: 'attachment_failed',
-        detail: `附件 (${attachments.map((a) => a.name).join(', ')}) 未能在 Gemini 输入区挂载成功，已中止发信防误判。(chips=${countAttachmentChips()}/${baseChips}, area="${diagArea}")`,
+        detail: `附件 (${attachments.map((a) => a.name).join(', ')}) 未能在 Gemini 输入区挂载成功，已中止发信防误判。(chips=${countAttachmentChips(editor)}/${baseChips}, root=${rootTag}, previews=[${previews}], text="${diagText}")`,
       };
     }
 

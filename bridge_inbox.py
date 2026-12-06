@@ -299,31 +299,76 @@ def _task_id_exists(bridge: Path, task_id: str) -> bool:
 
 
 def _rewrite_frontmatter_fields(task_md: str, updates: dict[str, str]) -> str:
-    """Update or insert simple scalar keys inside YAML frontmatter safely."""
+    """Update or insert simple scalar keys inside YAML frontmatter safely.
+
+    Also repairs Setext-eaten opening `---` (when Gemini emits `[[[BRIDGE_TASK]]]\\n---`
+    and Markdown turns the first `---` into `<h2>`, leaving top-of-file YAML keys bare).
+    """
     lines = task_md.splitlines()
+    fm: list[str] | None = None
+    body_start = 0
+
     if lines and lines[0].strip() == "---":
-        end_idx = None
         for idx in range(1, min(len(lines), 80)):
             if lines[idx].strip() == "---":
+                fm = lines[1:idx]
+                body_start = idx + 1
+                break
+    elif lines and re.match(r"^\s*`?(?:id|slug|type|executor|target_dir|auto_continue|requires_human)`?\s*:", lines[0], re.IGNORECASE):
+        # Recover bare YAML header lines until closing `---` or first Markdown heading / prose line
+        end_idx = 0
+        in_list = False
+        for idx in range(0, min(len(lines), 80)):
+            ln = lines[idx]
+            s = ln.strip()
+            if s == "---":
+                fm = lines[:idx]
+                body_start = idx + 1
+                end_idx = -1
+                break
+            if s.startswith("#"):
                 end_idx = idx
                 break
-        if end_idx is not None:
-            fm = lines[1:end_idx]
-            remaining = dict(updates)
-            new_fm: list[str] = []
-            for line in fm:
-                m = re.match(r"^(\s*`?)([a-zA-Z0-9_]+)(`?\s*:)(.*)$", line)
-                if m and m.group(2).lower() in remaining:
-                    key = m.group(2).lower()
-                    val = remaining.pop(key)
-                    if val != "":
-                        new_fm.append(f"{key}: {val}")
+            if s == "":
+                # Allow blank line inside YAML header if next non-empty line is a list item or YAML key
+                nxt = next((lines[j].strip() for j in range(idx + 1, min(len(lines), idx + 4)) if lines[j].strip()), "")
+                if nxt.startswith(("-", "*")) or re.match(r"^`?[a-zA-Z0-9_]+`?\s*:", nxt):
+                    end_idx = idx + 1
                     continue
-                new_fm.append(line)
-            for key, val in remaining.items():
+                end_idx = idx + 1
+                break
+            if re.match(r"^\s*`?[a-zA-Z0-9_]+`?\s*:", ln):
+                in_list = ln.split(":", 1)[1].strip() == ""
+                end_idx = idx + 1
+                continue
+            if re.match(r"^\s*[-*]\s+", ln) and (in_list or idx > 0):
+                end_idx = idx + 1
+                continue
+            end_idx = idx
+            break
+        if fm is None and end_idx > 0:
+            fm = [x for x in lines[:end_idx] if x.strip() != ""]
+            body_start = end_idx
+
+    if fm is not None:
+        remaining = dict(updates)
+        new_fm: list[str] = []
+        for line in fm:
+            m = re.match(r"^(\s*`?)([a-zA-Z0-9_]+)(`?\s*:)(.*)$", line)
+            if m and m.group(2).lower() in remaining:
+                key = m.group(2).lower()
+                val = remaining.pop(key)
                 if val != "":
                     new_fm.append(f"{key}: {val}")
-            return "\n".join(["---", *new_fm, "---", *lines[end_idx + 1 :]])
+                continue
+            new_fm.append(line)
+        for key, val in remaining.items():
+            if val != "":
+                new_fm.append(f"{key}: {val}")
+        body_lines = lines[body_start:]
+        while body_lines and body_lines[0].strip() == "":
+            body_lines = body_lines[1:]
+        return "\n".join(["---", *new_fm, "---", "", *body_lines])
 
     header_lines = ["---", *[f"{k}: {v}" for k, v in updates.items() if v != ""], "---", ""]
     return "\n".join(header_lines) + task_md

@@ -30,7 +30,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from bridge_common import (
     DEFAULT_BUS_DIR,
@@ -158,6 +158,7 @@ class BridgeController:
         self.agy_ls_address: str = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
         self.agy_csrf_token: str = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
         self.agy_project_id: str = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
+        self.ide_worker_heartbeats: dict[str, float] = {}
         self.state: dict[str, Any] = self._load_or_init_state()
         self._recover_inflight_jobs()
         self._save_state()
@@ -180,6 +181,7 @@ class BridgeController:
             "ide_window_turns": 0,
             "ide_handoff_seq": 0,
             "ide_active_conv_id": "",
+            "ide_active_target_dir": "",
             "ide_est_tokens": 0,
             "last_task_id": "",
             "last_target_dir": "",
@@ -1132,17 +1134,15 @@ class BridgeController:
             if (task_type == "PLAN" or not has_attachments)
             else "1. 请按任务单步骤落地文件/补丁并运行全部校验命令，严格遵守 `forbidden` 禁令；如外挂脚本仅因微小上下文差异无法应用，按任务单明确设计用原生编辑工具精准落盘并在回执中如实说明。"
         )
-        tools_dir = Path(__file__).resolve().parent
-        inbox_py = str(tools_dir / "bridge_inbox.py")
         return (
             f"请立即按照 `gemini-bridge` Skill（v2.2 本机总线目录 `{bus_str}`）执行收件箱任务单 `{task_file}`（task_id=`{task_id}`）。\n"
             f"要求：\n"
             f"{exec_guidance}\n"
-            f"2. 修改重要已有文件前先调用 `py -3 \"{inbox_py}\" --bridge \"{bus_str}\" backup \"{task_id}\" --base \"<target_dir>\" ...`。\n"
+            f"2. 修改重要已有文件前先调用 `py -3 \"C:\\Users\\alice\\.gemini\\bridge-tools\\bridge_inbox.py\" --bridge \"{bus_str}\" backup \"{task_id}\" --base \"<target_dir>\" ...`。\n"
             f"3. 运行任务单规定的全部验收测试与语法检查，若测试报错先根据真实堆栈修完再复测，保留真实退出码与关键输出。\n"
             f"4. 完成后必须将精炼客观回执写入 `{receipt_path}`，包含：执行端（`{executor.upper()}`）、状态（`COMPLETED` / `PARTIAL` / `FAILED` / `BLOCKED`）、变更文件清单与增删行数、测试退出码与关键输出。\n"
             f"5. 若目标目录发生代码/文件改动，调用 `pack_context.py --bus \"{bus_str}\" --target \"<target_dir>\"` 刷新快照（不要加 `--auto-send`，守护进程会自动回传）。\n"
-            f"6. 归档任务单：`py -3 \"{inbox_py}\" --bridge \"{bus_str}\" archive \"{task_id}\"`。"
+            f"6. 归档任务单：`py -3 \"C:\\Users\\alice\\.gemini\\bridge-tools\\bridge_inbox.py\" --bridge \"{bus_str}\" archive \"{task_id}\"`。"
         )
 
     def build_executor_cmd(
@@ -1369,9 +1369,32 @@ class BridgeController:
         is_handoff: bool = False,
         last_task_id: str = "",
         receipt_path: Path | None = None,
+        force_new: bool = False,
     ) -> str:
-        """Create a dedicated Antigravity IDE worker window (W1 for a new chain, or W2 relay when W1 nears context limit)."""
+        """Create (or reuse) a dedicated Antigravity IDE worker window (W1 for a chain, or W2 relay when W1 nears context limit)."""
+        norm_target = str(Path(target_dir).resolve()).lower() if target_dir and Path(target_dir).exists() else (target_dir or "").strip().replace("\\", "/").rstrip("/").lower()
         with self.lock:
+            if not is_handoff and not force_new:
+                active_cid = str(self.state.get("ide_active_conv_id") or "").strip()
+                active_target = str(self.state.get("ide_active_target_dir") or "").strip()
+                last_hb = self.ide_worker_heartbeats.get(active_cid, 0.0)
+                max_turns = int(self.cfg.get("max_ide_window_turns", 6))
+                max_tok = int(self.cfg.get("ide_max_context_tokens", 180000))
+                cur_turns = int(self.state.get("ide_window_turns", 0))
+                cur_tok = int(self.state.get("ide_est_tokens", 0))
+                same_proj = (not norm_target) or (not active_target) or (active_target == norm_target)
+                if (
+                    active_cid
+                    and (time.time() - last_hb) <= 15.0
+                    and same_proj
+                    and cur_turns < max_turns
+                    and cur_tok < max_tok
+                ):
+                    self.log_event(
+                        "INFO",
+                        f"Reused live IDE dedicated worker conversation {active_cid[:8]} (turns={cur_turns}/{max_turns}, tok={cur_tok}/{max_tok})",
+                    )
+                    return active_cid
             if is_handoff:
                 handoff_seq = int(self.state.get("ide_handoff_seq", 0)) + 1
                 self.state["ide_handoff_seq"] = handoff_seq
@@ -1410,14 +1433,14 @@ class BridgeController:
             f"1. **不要**重新打包发单（任务单已由主窗口或守护进程发往网页端）。\n"
             f"2. 直接挂载非阻塞后台等待命令（`run_command` 设 `WaitMsBeforeAsync=500`, `IsDaemon=False`, `NotificationTimeoutSeconds=1800`）：\n"
             f"   ```powershell\n"
-            f"   py -3 \"{ctl_py}\" --bus \"{bus_str}\" wait-event --since-seq {completion_seq} --timeout 1800\n"
+            f"   py -3 \"{ctl_py}\" --bus \"{bus_str}\" wait-event --worker --since-seq {completion_seq} --timeout 1800\n"
             f"   ```\n"
             f"3. 挂起后简要回复「{ready_reply}」即可。\n"
             f"4. 后台命令退出唤醒本窗口后：\n"
             f"   - 若输出 JSON 中 `outcome == \"ready_for_ide\"`：立即执行 `ide-claim <task_id>` → 读取任务单并用原生 `edit_file`/`write_file` 落地修改与验收测试 → 写回执并归档 → 执行 `ide-submit <task_id>`；\n"
-            f"   - 若 `ide-submit` 返回 `next_action == \"wait_next\"`，继续在本窗口挂下一个 `wait-event` 等待下一轮；\n"
+            f"   - 若 `ide-submit` 返回 `next_action == \"wait_next\"`，继续在本窗口挂下一个 `wait-event --worker --since-seq <completion_seq> --timeout 1800` 等待下一轮；\n"
             f"   - 若 `ide-submit` 返回 `next_action == \"handoff_done\"`，说明本窗口上下文已近上限并已自动创建新接力窗口，汇报交接结果并结束本窗口闭环；\n"
-            f"   - 若收到 `done` 或 `paused_human`，简短总结最终结果结束即可。"
+            f"   - 若收到 `done` 或 `stopped`，简短总结最终结果结束即可。"
         )
 
         req_body: dict[str, Any] = {
@@ -1436,6 +1459,7 @@ class BridgeController:
         with self.lock:
             self.state["last_agy_conversation_id"] = conv_id
             self.state["ide_active_conv_id"] = conv_id
+            self.state["ide_active_target_dir"] = norm_target
             self.state["ide_window_turns"] = 0
             self.state["ide_est_tokens"] = 0
             self._save_state()
@@ -1469,7 +1493,25 @@ class BridgeController:
                 return {"ok": False, "error": f"Pending IDE task is {pending.get('task_id')}, not {task_id}"}
             tid = str(pending["task_id"])
             cid = (conversation_id or "").strip()
-            if cid and self.state.get("ide_active_conv_id") != cid:
+            active_cid = str(self.state.get("ide_active_conv_id") or "").strip()
+            if cid and active_cid and cid != active_cid:
+                return {
+                    "ok": False,
+                    "error": f"Worker {cid[:8]} superseded by active worker {active_cid[:8]}; do not execute.",
+                    "superseded": True,
+                }
+            if self.state.get("status") == "EXECUTING":
+                existing = self.state.get("executing_task") or {}
+                existing_cid = str(existing.get("conversation_id") or "").strip()
+                if existing_cid and cid and existing_cid != cid:
+                    return {
+                        "ok": False,
+                        "error": f"Task {tid} already claimed by {existing_cid[:8]}",
+                        "already_claimed": True,
+                    }
+                if existing.get("task_id") == tid and (not cid or existing_cid == cid):
+                    return {"ok": True, "task": pending, "status": self.get_public_status()}
+            if cid and active_cid != cid:
                 self.state["ide_active_conv_id"] = cid
                 self.state["ide_window_turns"] = 0
             self.state["status"] = "EXECUTING"
@@ -2188,6 +2230,11 @@ def make_handler(ctrl: BridgeController):
             if not self._check_auth():
                 return
             if path in {"/api/health", "/api/ctl/status"}:
+                qs = parse_qs(urlparse(self.path).query)
+                wcid = (qs.get("worker_conv") or [""])[0].strip()
+                if wcid:
+                    with ctrl.lock:
+                        ctrl.ide_worker_heartbeats[wcid] = time.time()
                 self._send_json(HTTPStatus.OK, ctrl.get_public_status())
                 return
             if path == "/api/ext/poll":

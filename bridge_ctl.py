@@ -224,6 +224,7 @@ def _wait_until_settled(
     since_seq: int | None = None,
     poll_interval: float = 2.0,
     stop_on_ide_ready: bool = False,
+    ignore_pause: bool = False,
 ) -> int:
     """Wait until the auto-relay loop emits a new completion/pause event, IDE ready task, or settles cleanly."""
     deadline = time.time() + max(5, timeout_sec)
@@ -234,7 +235,7 @@ def _wait_until_settled(
 
     def _summarize(st: dict[str, Any], outcome: str) -> dict[str, Any]:
         return {
-            "ok": outcome in {"done", "round_limit", "settled_idle", "ready_for_ide"},
+            "ok": outcome in {"done", "round_limit", "settled_idle", "ready_for_ide", "superseded"},
             "outcome": outcome,
             "status": st.get("status"),
             "agy_dispatch_mode": st.get("agy_dispatch_mode", "cli"),
@@ -250,14 +251,23 @@ def _wait_until_settled(
         }
 
     baseline_seq = since_seq
+    worker_conv_id = (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip() if ignore_pause else ""
+    status_path = f"/api/ctl/status?worker_conv={worker_conv_id}" if worker_conv_id else "/api/ctl/status"
     if baseline_seq is None:
         try:
-            init_st = _api(cfg, "GET", "/api/ctl/status")
+            init_st = _api(cfg, "GET", status_path)
             baseline_seq = int(init_st.get("completion_seq") or 0)
+            active_cid = str(init_st.get("ide_active_conv_id") or "").strip()
+            if worker_conv_id and active_cid and active_cid != worker_conv_id:
+                print(json.dumps(_summarize(init_st, "superseded"), ensure_ascii=False, indent=2))
+                return 0
             if stop_on_ide_ready and init_st.get("status") == "READY_FOR_IDE" and init_st.get("ide_pending_task"):
                 print(json.dumps(_summarize(init_st, "ready_for_ide"), ensure_ascii=False, indent=2))
                 return 10
-            if init_st.get("status") in {"PAUSED_HUMAN", "STOPPED"}:
+            if init_st.get("status") == "STOPPED":
+                print(json.dumps(_summarize(init_st, "stopped"), ensure_ascii=False, indent=2))
+                return 2
+            if not ignore_pause and init_st.get("status") == "PAUSED_HUMAN":
                 print(json.dumps(_summarize(init_st, "paused_human"), ensure_ascii=False, indent=2))
                 return 2
         except RuntimeError as exc:
@@ -267,7 +277,7 @@ def _wait_until_settled(
     start_ts = time.time()
     while time.time() < deadline:
         try:
-            st = _api(cfg, "GET", "/api/ctl/status")
+            st = _api(cfg, "GET", status_path)
             consecutive_errors = 0
         except RuntimeError as exc:
             consecutive_errors += 1
@@ -276,6 +286,11 @@ def _wait_until_settled(
                 return 1
             time.sleep(max(1.0, poll_interval))
             continue
+
+        active_cid = str(st.get("ide_active_conv_id") or "").strip()
+        if worker_conv_id and active_cid and active_cid != worker_conv_id:
+            print(json.dumps(_summarize(st, "superseded"), ensure_ascii=False, indent=2))
+            return 0
 
         cur_seq = int(st.get("completion_seq") or 0)
         cur_status = str(st.get("status") or "")
@@ -310,11 +325,24 @@ def _wait_until_settled(
         if cur_seq > baseline_seq:
             comp = st.get("last_completion") or {}
             kind = str(comp.get("kind") or "done")
-            code = 0 if kind in {"done", "round_limit"} else 2
-            print(json.dumps(_summarize(st, kind), ensure_ascii=False, indent=2))
-            return code
+            if ignore_pause and kind not in {"done", "round_limit"} and cur_status != "STOPPED":
+                # Dedicated IDE worker stays alive across temporary PAUSED_HUMAN (e.g. approval/retry)
+                # so once user clicks Approve/Resume, the SAME window claims the next round with warm KV cache.
+                baseline_seq = cur_seq
+                print(
+                    f"[WAIT] Worker staying alive across temporary {cur_status} (seq={cur_seq}); waiting for resume/approve...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                code = 0 if kind in {"done", "round_limit"} else 2
+                print(json.dumps(_summarize(st, kind), ensure_ascii=False, indent=2))
+                return code
 
-        if st.get("status") in {"PAUSED_HUMAN", "STOPPED"}:
+        if cur_status == "STOPPED":
+            print(json.dumps(_summarize(st, "stopped"), ensure_ascii=False, indent=2))
+            return 2
+        if not ignore_pause and cur_status == "PAUSED_HUMAN":
             print(json.dumps(_summarize(st, "paused_human"), ensure_ascii=False, indent=2))
             return 2
 
@@ -436,10 +464,11 @@ def main() -> int:
     p_wait.add_argument("--timeout", type=int, default=1800, help="Max seconds to wait (default 1800)")
     p_wait.add_argument("--poll", type=float, default=2.0, help="Poll interval seconds (default 2.0)")
 
-    p_wev = sub.add_parser("wait-event", help="Wait for READY_FOR_IDE task (exit 10), DONE (exit 0), or PAUSED (exit 2)")
+    p_wev = sub.add_parser("wait-event", help="Wait for READY_FOR_IDE task (exit 10), DONE (exit 0), or PAUSED/STOPPED (exit 2)")
     p_wev.add_argument("--since-seq", type=int, default=None, help="Completion sequence baseline")
     p_wev.add_argument("--timeout", type=int, default=1800, help="Max seconds to wait (default 1800)")
     p_wev.add_argument("--poll", type=float, default=1.5, help="Poll interval seconds (default 1.5)")
+    p_wev.add_argument("--worker", action="store_true", help="Dedicated IDE worker mode: stay alive across temporary PAUSED_HUMAN until resume/done/stop")
 
     p_claim = sub.add_parser("ide-claim", help="Claim the current READY_FOR_IDE task in this IDE conversation")
     p_claim.add_argument("task_id", nargs="?", default="", help="Optional task ID to verify")
@@ -520,7 +549,14 @@ def main() -> int:
         return _wait_until_settled(cfg, args.timeout, since_seq=args.since_seq, poll_interval=args.poll, stop_on_ide_ready=False)
 
     if args.cmd == "wait-event":
-        return _wait_until_settled(cfg, args.timeout, since_seq=args.since_seq, poll_interval=args.poll, stop_on_ide_ready=True)
+        return _wait_until_settled(
+            cfg,
+            args.timeout,
+            since_seq=args.since_seq,
+            poll_interval=args.poll,
+            stop_on_ide_ready=True,
+            ignore_pause=bool(args.worker),
+        )
 
     try:
         _sync_agy_session(cfg)

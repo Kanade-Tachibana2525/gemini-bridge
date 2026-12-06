@@ -125,7 +125,7 @@ def default_config(bus_dir: Path) -> dict[str, Any]:
         "mirror_drive_dir": "",
         "fetch_allowed_roots": [
             str(bus_dir),
-            str(Path(__file__).resolve().parent),
+            str(Path.home() / ".gemini" / "bridge-tools"),
         ],
     }
 
