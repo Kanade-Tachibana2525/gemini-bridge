@@ -608,12 +608,13 @@ def _strip_forbidden_section(task_md: str) -> str:
                 continue
             if stripped == "---" or stripped.startswith("#"):
                 in_forbidden = False
-            elif re.match(r"^\s+-\s+", line):
-                continue
+            elif re.match(r"^\s*[-*]\s+", line):
+                if not re.search(r"(?:但是|但|不过|除非|\bbut\b|\bexcept\b|;|&&)", line, re.IGNORECASE):
+                    continue
             else:
                 in_forbidden = False
         # Only skip pure prohibition statements (no contrast conjunctions like 但是/但/不过/except/but)
-        if re.search(r"^\s*[-*]?\s*(?:严禁|禁止|不得|切勿|不要|do not|never)\b", line, re.IGNORECASE):
+        if re.search(r"^\s*[-*]?\s*(?:严禁|禁止|不得|切勿|不要|(?:do not|never)\b)", line, re.IGNORECASE):
             if not re.search(r"(?:但是|但|不过|除非|\bbut\b|\bexcept\b|;|&&)", line, re.IGNORECASE):
                 continue
         cleaned_lines.append(line)
