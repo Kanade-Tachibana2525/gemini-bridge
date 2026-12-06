@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const BRIDGE_VER = '2.2.11';
+  const BRIDGE_VER = '2.2.12';
   if (typeof window.__GEMINI_BRIDGE_V2_CLEANUP__ === 'function') {
     try {
       window.__GEMINI_BRIDGE_V2_CLEANUP__();
@@ -142,24 +142,50 @@
     return null;
   }
 
-  function findSendButton() {
+  function findSendButton(editor) {
+    const scope =
+      (editor && editor.isConnected && editor.closest('input-area-v2, .input-area-container, .input-area, .text-input-field, form')) ||
+      document.querySelector('input-area-v2, .input-area-container') ||
+      document;
+    const isFeedbackBtn = (el) => {
+      const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('mattooltip') || ''} ${el.innerText || ''}`;
+      return /反馈|feedback/i.test(label);
+    };
+    const isUsable = (el) => {
+      if (!el || el.offsetParent === null || isFeedbackBtn(el)) return false;
+      const st = window.getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return (
+        st.display !== 'none' &&
+        st.visibility !== 'hidden' &&
+        st.pointerEvents !== 'none' &&
+        Number(st.opacity || '1') > 0.05 &&
+        rect.width > 4 &&
+        rect.height > 4
+      );
+    };
     const selectors = [
       'button.send-button',
+      'button[data-test-id="send-button"]',
+      'button[aria-label="发送消息"]',
+      'button[aria-label="发送"]',
+      'button[aria-label="Send message"]',
       'button[aria-label*="发送"]',
       'button[aria-label*="Send message"]',
       'button[aria-label*="Send"]',
-      'button[data-test-id="send-button"]',
     ];
     for (const sel of selectors) {
-      const el = document.querySelector(sel);
-      if (el && el.offsetParent !== null) return el;
+      const nodes = scope.querySelectorAll(sel);
+      for (const el of nodes) {
+        if (isUsable(el)) return el;
+      }
     }
-    const icons = document.querySelectorAll('mat-icon, span.google-symbols');
+    const icons = scope.querySelectorAll('mat-icon, span.google-symbols');
     for (const icon of icons) {
       const txt = (icon.textContent || '').trim().toLowerCase();
       if (txt === 'send') {
         const btn = icon.closest('button');
-        if (btn && btn.offsetParent !== null) return btn;
+        if (isUsable(btn)) return btn;
       }
     }
     return null;
@@ -541,7 +567,7 @@
       let clicked = false;
       let btnSeen = null;
       while (Date.now() - start < 10000) {
-        const btn = findSendButton();
+        const btn = findSendButton(curEd);
         btnSeen = btn;
         if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
           if (attempt >= 2) {
@@ -554,17 +580,20 @@
         }
         await sleep(250);
       }
-      if (!clicked && curEd && curEd.isConnected) {
+      if ((!clicked || attempt >= 2) && curEd && curEd.isConnected) {
         curEd.focus();
-        curEd.dispatchEvent(
-          new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true })
-        );
+        for (const evtType of ['keydown', 'keypress', 'keyup']) {
+          curEd.dispatchEvent(
+            new KeyboardEvent(evtType, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true })
+          );
+        }
       }
       await sleep(1400);
       const afterEd = findEditor();
       const textLen = afterEd && afterEd.isConnected ? (afterEd.innerText || afterEd.value || '').trim().length : 0;
       const respCount = getResponseContainers().length;
-      lastDiag = `clicked=${clicked}, btn=${Boolean(btnSeen)}, disabled=${btnSeen ? Boolean(btnSeen.disabled || btnSeen.getAttribute('aria-disabled') === 'true') : 'none'}, textLen=${textLen}`;
+      const btnInfo = btnSeen ? `${btnSeen.getAttribute('aria-label') || ''}|${(btnSeen.className || '').toString().slice(0, 32)}` : 'none';
+      lastDiag = `clicked=${clicked}, btn=${btnInfo}, disabled=${btnSeen ? Boolean(btnSeen.disabled || btnSeen.getAttribute('aria-disabled') === 'true') : 'none'}, textLen=${textLen}`;
       if (textLen === 0 || isGenerating() || respCount > prevRespCount) {
         return true;
       }
@@ -574,7 +603,16 @@
     const finalEd = findEditor();
     const finalLen = finalEd && finalEd.isConnected ? (finalEd.innerText || finalEd.value || '').trim().length : 0;
     if (finalLen > 0 && !isGenerating() && getResponseContainers().length <= prevRespCount) {
-      throw { event: 'dom_error', detail: `多次点击发送失败，文本仍滞留在输入框 (${lastDiag})` };
+      let scopeBtns = '';
+      try {
+        const sc = (finalEd && finalEd.closest('input-area-v2, .input-area-container, form')) || document;
+        scopeBtns = Array.from(sc.querySelectorAll('button'))
+          .filter((b) => b.offsetParent !== null)
+          .slice(0, 8)
+          .map((b) => `${b.getAttribute('aria-label') || b.innerText.trim().slice(0, 12)}[${b.disabled || b.getAttribute('aria-disabled') === 'true' ? 'dis' : 'ok'}]`)
+          .join(';');
+      } catch {}
+      throw { event: 'dom_error', detail: `多次点击发送失败，文本仍滞留在输入框 (${lastDiag} | btns=${scopeBtns})` };
     }
     return true;
   }
