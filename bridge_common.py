@@ -407,12 +407,24 @@ def parse_web_reply(raw_text: str) -> dict[str, Any]:
             fence_char = None
             fence_len = 0
 
+    def _unwrap_marker_line(line: str) -> str:
+        s = line.strip(" \t\u00a0")
+        # Handle Setext heading / Markdown decoration around standalone protocol markers
+        # e.g. `## [[[BRIDGE_TASK]]]` when Gemini emits `[[[BRIDGE_TASK]]]\n---`
+        s = re.sub(r"^(?:#{1,6}\s+|>\s+)+", "", s).strip(" \t\u00a0")
+        if (s.startswith("**") and s.endswith("**")) or (s.startswith("__") and s.endswith("__")):
+            s = s[2:-2].strip(" \t\u00a0")
+        if s.startswith("`") and s.endswith("`") and s.count("`") == 2:
+            s = s[1:-1].strip(" \t\u00a0")
+        return s
+
     for line in lines:
         if open_block is None:
-            if _RE_END_LINE.match(line):
+            mline = _unwrap_marker_line(line)
+            if _RE_END_LINE.match(mline):
                 has_end_marker = True
                 continue
-            m = _RE_OPEN_TASK.match(line)
+            m = _RE_OPEN_TASK.match(mline)
             if m:
                 saw_any_protocol = True
                 open_block = "TASK"
@@ -421,7 +433,7 @@ def parse_web_reply(raw_text: str) -> dict[str, Any]:
                 fence_char = None
                 fence_len = 0
                 continue
-            m = _RE_OPEN_FILE.match(line)
+            m = _RE_OPEN_FILE.match(mline)
             if m:
                 saw_any_protocol = True
                 open_block = "FILE"
@@ -430,7 +442,7 @@ def parse_web_reply(raw_text: str) -> dict[str, Any]:
                 fence_char = None
                 fence_len = 0
                 continue
-            m = _RE_OPEN_FETCH.match(line)
+            m = _RE_OPEN_FETCH.match(mline)
             if m:
                 saw_any_protocol = True
                 open_block = "FETCH"
@@ -439,7 +451,7 @@ def parse_web_reply(raw_text: str) -> dict[str, Any]:
                 fence_char = None
                 fence_len = 0
                 continue
-            m = _RE_OPEN_DONE.match(line)
+            m = _RE_OPEN_DONE.match(mline)
             if m:
                 saw_any_protocol = True
                 open_block = "DONE"
@@ -448,7 +460,7 @@ def parse_web_reply(raw_text: str) -> dict[str, Any]:
                 fence_char = None
                 fence_len = 0
                 continue
-            m = _RE_OPEN_HANDOFF.match(line)
+            m = _RE_OPEN_HANDOFF.match(mline)
             if m:
                 saw_any_protocol = True
                 open_block = "HANDOFF"
@@ -461,25 +473,26 @@ def parse_web_reply(raw_text: str) -> dict[str, Any]:
 
         # Inside an open block: only recognize closing marker when NOT inside a fenced code block
         if fence_char is None:
-            if open_block == "TASK" and _RE_CLOSE_TASK.match(line):
+            mline = _unwrap_marker_line(line)
+            if open_block == "TASK" and _RE_CLOSE_TASK.match(mline):
                 task_blocks.append((open_attrs, _strip_outer_code_fence("\n".join(buf))))
                 open_block = None
                 continue
-            if open_block == "FILE" and _RE_CLOSE_FILE.match(line):
+            if open_block == "FILE" and _RE_CLOSE_FILE.match(mline):
                 fname = Path(open_attrs.get("name") or open_attrs.get("filename") or "").name
                 if fname:
                     file_blocks.append({"name": fname, "content": _strip_outer_code_fence("\n".join(buf))})
                 open_block = None
                 continue
-            if open_block == "FETCH" and _RE_CLOSE_FETCH.match(line):
+            if open_block == "FETCH" and _RE_CLOSE_FETCH.match(mline):
                 fetch_blocks.append(_strip_outer_code_fence("\n".join(buf)))
                 open_block = None
                 continue
-            if open_block == "DONE" and _RE_CLOSE_DONE.match(line):
+            if open_block == "DONE" and _RE_CLOSE_DONE.match(mline):
                 done_blocks.append(_strip_outer_code_fence("\n".join(buf)))
                 open_block = None
                 continue
-            if open_block == "HANDOFF" and _RE_CLOSE_HANDOFF.match(line):
+            if open_block == "HANDOFF" and _RE_CLOSE_HANDOFF.match(mline):
                 handoff_blocks.append(_strip_outer_code_fence("\n".join(buf)))
                 open_block = None
                 continue
