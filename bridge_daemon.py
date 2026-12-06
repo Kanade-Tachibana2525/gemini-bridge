@@ -1361,40 +1361,70 @@ class BridgeController:
             self._save_state()
         self.log_event("INFO", f"Round {round_num}: task {task_id} passed audit -> READY_FOR_IDE (in-session IDE loop)")
 
-    def _spawn_ide_handoff_conversation(
+    def launch_ide_worker_window(
         self,
         target_dir: str,
-        last_task_id: str,
-        receipt_path: Path,
         completion_seq: int,
-        reason: str,
+        reason: str = "dedicated_worker",
+        is_handoff: bool = False,
+        last_task_id: str = "",
+        receipt_path: Path | None = None,
     ) -> str:
-        """Create a fresh relay IDE conversation (A2) that immediately resumes waiting on the same bridge loop."""
+        """Create a dedicated Antigravity IDE worker window (W1 for a new chain, or W2 relay when W1 nears context limit)."""
         with self.lock:
-            handoff_seq = int(self.state.get("ide_handoff_seq", 0)) + 1
-            self.state["ide_handoff_seq"] = handoff_seq
+            if is_handoff:
+                handoff_seq = int(self.state.get("ide_handoff_seq", 0)) + 1
+                self.state["ide_handoff_seq"] = handoff_seq
+            else:
+                handoff_seq = 0
+                self.state["ide_handoff_seq"] = 0
             self._save_state()
+
         proj_label = Path(target_dir).name if target_dir else "workspace"
         ctl_py = str(Path(__file__).resolve().parent / "bridge_ctl.py")
         bus_str = str(self.bus_dir)
-        handoff_prompt = (
-            f"你正在自动接棒上一个 Antigravity IDE 窗口的 `gemini-bridge` 同窗闭环（接力 #{handoff_seq}，原因：{reason}）。\n"
-            f"- 本机总线：`{bus_str}`\n"
-            f"- 目标目录：`{target_dir or '(见下一轮任务单)'}`\n"
-            f"- 上一轮已完成任务：`{last_task_id}`，回执位于 `{receipt_path}`\n\n"
-            f"请**立即**遵循 `gemini-bridge` Skill 的 `ide` 同窗闭环协议：\n"
-            f"1. 不要重新打包发单（上一轮回执已由守护进程自动推回网页端复核）。\n"
-            f"2. 直接挂载非阻塞后台等待命令（`WaitMsBeforeAsync=500`, `IsDaemon=False`, `NotificationTimeoutSeconds=1800`）：\n"
+
+        if is_handoff:
+            title = f"[Bridge] {proj_label} · 接力 #{handoff_seq}"
+            intro = (
+                f"你正在自动接棒上一个 Antigravity IDE 执行窗口的 `gemini-bridge` 闭环（接力 #{handoff_seq}，原因：{reason}）。\n"
+                f"- 本机总线：`{bus_str}`\n"
+                f"- 目标目录：`{target_dir or '(见下一轮任务单)'}`\n"
+                f"- 上一轮已完成任务：`{last_task_id}`，回执位于 `{receipt_path}`\n"
+            )
+            ready_reply = f"接力窗口 #{handoff_seq} 已就绪，正在等待网页端下一轮任务单或收官信号"
+            tags = ["gemini-bridge", "ide-handoff", proj_label]
+        else:
+            title = f"[Bridge] {proj_label} · 执行窗"
+            intro = (
+                f"你是项目 `{proj_label}` 的专属 `gemini-bridge` IDE 执行窗口（多轮任务链全程都在本窗口内完成，无需每轮开新窗；接近上下文上限时会自动换窗接力）。\n"
+                f"- 本机总线：`{bus_str}`\n"
+                f"- 目标目录：`{target_dir or '(见任务单)'}`\n"
+            )
+            ready_reply = f"专属执行窗口已就绪（{proj_label}），正在等待网页端下发规划任务单"
+            tags = ["gemini-bridge", "ide-worker", proj_label]
+
+        worker_prompt = (
+            f"{intro}\n"
+            f"请**立即**遵循 `gemini-bridge` Skill 的 `ide` 专属窗闭环协议：\n"
+            f"1. **不要**重新打包发单（任务单已由主窗口或守护进程发往网页端）。\n"
+            f"2. 直接挂载非阻塞后台等待命令（`run_command` 设 `WaitMsBeforeAsync=500`, `IsDaemon=False`, `NotificationTimeoutSeconds=1800`）：\n"
             f"   ```powershell\n"
             f"   py -3 \"{ctl_py}\" --bus \"{bus_str}\" wait-event --since-seq {completion_seq} --timeout 1800\n"
             f"   ```\n"
-            f"3. 挂起后简要回复「接力窗口 #{handoff_seq} 已就绪，正在等待网页端下一轮任务单或收官信号」即可；唤醒后若退出码为 `10`，按 `ide-claim` → 执行修改与测试 → 写回执归档 → `ide-submit` 继续闭环。"
+            f"3. 挂起后简要回复「{ready_reply}」即可。\n"
+            f"4. 后台命令退出唤醒本窗口后：\n"
+            f"   - 若输出 JSON 中 `outcome == \"ready_for_ide\"`：立即执行 `ide-claim <task_id>` → 读取任务单并用原生 `edit_file`/`write_file` 落地修改与验收测试 → 写回执并归档 → 执行 `ide-submit <task_id>`；\n"
+            f"   - 若 `ide-submit` 返回 `next_action == \"wait_next\"`，继续在本窗口挂下一个 `wait-event` 等待下一轮；\n"
+            f"   - 若 `ide-submit` 返回 `next_action == \"handoff_done\"`，说明本窗口上下文已近上限并已自动创建新接力窗口，汇报交接结果并结束本窗口闭环；\n"
+            f"   - 若收到 `done` 或 `paused_human`，简短总结最终结果结束即可。"
         )
+
         req_body: dict[str, Any] = {
-            "title": f"[Bridge] {proj_label} · 接力 #{handoff_seq}",
+            "title": title,
             "model": self.cfg.get("agy_ide_model") or self.cfg.get("agy_ui_model") or "pro",
-            "tags": ["gemini-bridge", "ide-handoff", proj_label],
-            "prompt": [{"text": handoff_prompt}],
+            "tags": tags,
+            "prompt": [{"text": worker_prompt}],
         }
         if self.agy_project_id and self.agy_project_id != "outside-of-project":
             req_body["projectId"] = self.agy_project_id
@@ -1409,8 +1439,26 @@ class BridgeController:
             self.state["ide_window_turns"] = 0
             self.state["ide_est_tokens"] = 0
             self._save_state()
-        self.log_event("INFO", f"Spawned IDE relay conversation {conv_id[:8]} (#{handoff_seq}, reason={reason})")
+        kind_tag = f"relay #{handoff_seq}" if is_handoff else "dedicated worker"
+        self.log_event("INFO", f"Spawned IDE {kind_tag} conversation {conv_id[:8]} (proj={proj_label}, reason={reason})")
         return conv_id
+
+    def _spawn_ide_handoff_conversation(
+        self,
+        target_dir: str,
+        last_task_id: str,
+        receipt_path: Path,
+        completion_seq: int,
+        reason: str,
+    ) -> str:
+        return self.launch_ide_worker_window(
+            target_dir=target_dir,
+            completion_seq=completion_seq,
+            reason=reason,
+            is_handoff=True,
+            last_task_id=last_task_id,
+            receipt_path=receipt_path,
+        )
 
     def claim_ide_task(self, task_id: str, conversation_id: str = "") -> dict[str, Any]:
         with self.lock:
@@ -2046,6 +2094,7 @@ class BridgeController:
                 "default_executor": self.cfg.get("default_executor", "agy"),
                 "agy_dispatch_mode": ("ide" if (self.cfg.get("agy_dispatch_mode") or "cli").lower() in {"ide", "ui"} else "cli"),
                 "agy_ide_ready": bool(self.agy_ls_address and self.agy_csrf_token),
+                "ide_dedicated_window": bool(self.cfg.get("ide_dedicated_window", True)),
                 "reuse_local_session": bool(self.cfg.get("reuse_local_session", True)),
                 "local_sessions_count": len(self.state.get("project_sessions") or {}),
                 "last_agy_conversation_id": self.state.get("last_agy_conversation_id", ""),
@@ -2222,6 +2271,18 @@ def make_handler(ctrl: BridgeController):
                     if changed:
                         save_config(ctrl.cfg, ctrl.bus_dir)
                 self._send_json(HTTPStatus.OK, ctrl.get_public_status())
+                return
+            if path == "/api/ctl/ide-launch-worker":
+                try:
+                    cid = ctrl.launch_ide_worker_window(
+                        target_dir=str(data.get("target_dir") or ctrl.state.get("last_target_dir") or ""),
+                        completion_seq=int(data.get("completion_seq") if data.get("completion_seq") is not None else ctrl.state.get("completion_seq", 0)),
+                        reason=str(data.get("reason") or "dedicated_worker"),
+                        is_handoff=False,
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "conversation_id": cid})
+                except Exception as exc:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
                 return
             if path == "/api/ctl/ide-claim":
                 res = ctrl.claim_ide_task(

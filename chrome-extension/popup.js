@@ -109,8 +109,8 @@ function renderState(res) {
   const isIde = ['ide', 'ui'].includes((daemonStatus.agy_dispatch_mode || 'cli').toLowerCase());
   $('uiModeToggle').checked = isIde;
   $('uiModeLabel').textContent = isIde
-    ? 'IDE 同窗闭环模式（满额自动开接力窗）'
-    : '后台 CLI 缓存复用（开=IDE 同窗闭环）';
+    ? 'IDE 专属执行窗（满额自动换窗接力）'
+    : '后台 CLI 缓存复用（开=IDE 专属执行窗）';
 
   if (st === 'PAUSED_HUMAN' || st === 'STOPPED' || daemonStatus.paused) {
     setDot('dot-warn');

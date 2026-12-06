@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const BRIDGE_VER = '2.2.9';
+  const BRIDGE_VER = '2.2.10';
   if (typeof window.__GEMINI_BRIDGE_V2_CLEANUP__ === 'function') {
     try {
       window.__GEMINI_BRIDGE_V2_CLEANUP__();
@@ -482,13 +482,44 @@
     await sleep(300);
   }
 
+  async function waitForAttachmentUploadsSettled(maxWaitMs = 15000) {
+    const start = Date.now();
+    while (Date.now() - start < maxWaitMs) {
+      const inputArea = document.querySelector('input-area-v2, .input-area-container, form') || document.body;
+      const spinners = inputArea.querySelectorAll(
+        'mat-progress-spinner, mat-progress-bar, [role="progressbar"], .upload-progress, .uploading, [aria-label*="Uploading" i], [aria-label*="上传中"]'
+      );
+      let activeSpinner = false;
+      for (const sp of spinners) {
+        if (sp && sp.offsetParent !== null) {
+          activeSpinner = true;
+          break;
+        }
+      }
+      if (!activeSpinner) return;
+      await sleep(350);
+    }
+  }
+
   async function clickSend(editor) {
-    for (let attempt = 0; attempt < 4; attempt += 1) {
+    await waitForAttachmentUploadsSettled(15000);
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      if (attempt > 0) {
+        await waitForAttachmentUploadsSettled(6000);
+        try {
+          editor.focus();
+          editor.dispatchEvent(new Event('input', { bubbles: true }));
+        } catch {}
+      }
       const start = Date.now();
       let clicked = false;
       while (Date.now() - start < 10000) {
         const btn = findSendButton();
         if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+          if (attempt >= 2) {
+            btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+            btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true }));
+          }
           btn.click();
           clicked = true;
           break;
@@ -501,13 +532,13 @@
           new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true })
         );
       }
-      await sleep(1200);
+      await sleep(1400);
       const stillHasText = ((editor.innerText || editor.value || '').trim().length > 0);
       if (!stillHasText || isGenerating()) {
         return true;
       }
       // Attachments may still be finalizing on a brand-new chat; retry send after short settle
-      await sleep(1500);
+      await sleep(1600);
     }
     const finalStillHasText = ((editor.innerText || editor.value || '').trim().length > 0);
     if (finalStillHasText && !isGenerating()) {

@@ -95,6 +95,7 @@ def default_config(bus_dir: Path) -> dict[str, Any]:
         "default_executor": "agy",
         "agy_dispatch_mode": "cli",
         "agy_ide_model": "pro",
+        "ide_dedicated_window": True,
         "max_ide_window_turns": 6,
         "ide_max_context_tokens": 180000,
         "reuse_local_session": True,

@@ -295,7 +295,8 @@ forbidden:
                 raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
                 assert self.headers.get("x-antigravity-csrf-token") == "test-csrf"
                 ls_calls.append({"path": self.path, "body": json.loads(raw_body)})
-                resp = {"conversation": {"id": "conv-relay-a2", "state": {"runState": "RUN_STATE_RUNNING"}}}
+                conv_id = "conv-worker-w1" if len(ls_calls) == 1 else "conv-relay-a2"
+                resp = {"conversation": {"id": conv_id, "state": {"runState": "RUN_STATE_RUNNING"}}}
                 raw = json.dumps(resp).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -344,6 +345,44 @@ forbidden:
                 th_srv = threading.Thread(target=srv.serve_forever, daemon=True)
                 th_srv.start()
                 try:
+                    mock_env = {
+                        **os.environ,
+                        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{ls_port}",
+                        "ANTIGRAVITY_CSRF_TOKEN": "test-csrf",
+                        "ANTIGRAVITY_PROJECT_ID": "",
+                    }
+
+                    # 0) `bridge_ctl.py send` in `ide` mode auto-launches 1 dedicated IDE worker window (W1)
+                    send_res = subprocess.run(
+                        [
+                            sys.executable,
+                            str(TOOLS_DIR / "bridge_ctl.py"),
+                            "--bus",
+                            str(bus),
+                            "send",
+                            "--no-autostart",
+                            "--target",
+                            str(work),
+                            "-m",
+                            "run ide dedicated worker test",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        env=mock_env,
+                    )
+                    self.assertEqual(send_res.returncode, 0, send_res.stderr)
+                    s_out = send_res.stdout[send_res.stdout.index("{"):]
+                    s_json = json.loads(s_out)
+                    self.assertEqual(s_json["agy_dispatch_mode"], "ide")
+                    self.assertEqual(s_json["ide_worker_conv_id"], "conv-worker-w1")
+                    self.assertEqual(len(ls_calls), 1)
+                    self.assertIn("执行窗", ls_calls[0]["body"]["title"])
+                    self.assertIn("wait-event", ls_calls[0]["body"]["prompt"][0]["text"])
+                    # Clear the test send job from pending queue before checking receipt enqueue count below
+                    for pj in ctrl.list_pending_jobs():
+                        pj.unlink(missing_ok=True)
+
                     # Drop a safe task into inbox and run _process_inbox_once -> must become READY_FOR_IDE (not spawn CLI)
                     task_md = (
                         f"---\nid: 20261206-70\nslug: ide-r1\ntype: PLAN\nexecutor: agy\n"
@@ -355,13 +394,6 @@ forbidden:
                     self.assertEqual(st["status"], "READY_FOR_IDE")
                     self.assertEqual(st["agy_dispatch_mode"], "ide")
                     self.assertEqual(st["ide_pending_task"]["task_id"], "20261206-70")
-
-                    mock_env = {
-                        **os.environ,
-                        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{ls_port}",
-                        "ANTIGRAVITY_CSRF_TOKEN": "test-csrf",
-                        "ANTIGRAVITY_PROJECT_ID": "",
-                    }
 
                     # `bridge_ctl.py wait-event` exits immediately with code 10
                     wres = subprocess.run(
@@ -402,7 +434,7 @@ forbidden:
                     self.assertEqual(sj1["next_action"], "wait_next")
                     self.assertFalse(sj1["ide_rollover"])
                     self.assertEqual(len(ctrl.list_pending_jobs()), 1)
-                    self.assertEqual(len(ls_calls), 0)
+                    self.assertEqual(len(ls_calls), 1)  # Still only W1; no extra window created on Round 1!
 
                     # Round 2 exceeds token budget -> auto-spawns A2 relay conversation (`handoff_done`)
                     task_md2 = (
@@ -425,9 +457,10 @@ forbidden:
                     self.assertTrue(sj2["ide_rollover"])
                     self.assertEqual(sj2["next_action"], "handoff_done")
                     self.assertEqual(sj2["handoff_conv_id"], "conv-relay-a2")
-                    self.assertEqual(len(ls_calls), 1)
-                    self.assertTrue(ls_calls[0]["path"].endswith("/CreateConversation"))
-                    self.assertIn("wait-event", ls_calls[0]["body"]["prompt"][0]["text"])
+                    self.assertEqual(len(ls_calls), 2)
+                    self.assertTrue(ls_calls[1]["path"].endswith("/CreateConversation"))
+                    self.assertIn("接力 #1", ls_calls[1]["body"]["title"])
+                    self.assertIn("wait-event", ls_calls[1]["body"]["prompt"][0]["text"])
                 finally:
                     srv.shutdown()
                     srv.server_close()
@@ -1051,11 +1084,11 @@ forbidden:
             self.assertTrue(log2.is_file(), "Expected daemon.log.2 to be retained after multiple rotations")
             self.assertLessEqual(log0.stat().st_size, 1024, "Active daemon.log size should remain bounded")
 
-    # Scenario 24: Extension 2.2.9 version/routing consistency & PowerShell AST syntax validation
+    # Scenario 24: Extension 2.2.10 version/routing consistency & PowerShell AST syntax validation
     def test_24_extension_version_routing_and_ps1_ast(self) -> None:
         mf = json.loads((EXT_DIR / "manifest.json").read_text(encoding="utf-8"))
         version = mf["version"]
-        self.assertEqual(version, "2.2.9")
+        self.assertEqual(version, "2.2.10")
 
         content_js = (EXT_DIR / "content.js").read_text(encoding="utf-8")
         bg_js = (EXT_DIR / "background.js").read_text(encoding="utf-8")

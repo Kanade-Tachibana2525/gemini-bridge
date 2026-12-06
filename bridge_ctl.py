@@ -167,10 +167,34 @@ def cmd_send(args: argparse.Namespace, bus_dir: Path, cfg: dict[str, Any]) -> in
         res = _api(cfg, "POST", "/api/ctl/enqueue", payload)
         try:
             st = _api(cfg, "GET", "/api/ctl/status")
-            res["agy_dispatch_mode"] = st.get("agy_dispatch_mode", "cli")
+            mode = st.get("agy_dispatch_mode", "cli")
+            res["agy_dispatch_mode"] = mode
             bt = st.get("bound_tab") or {}
             if not bt.get("tabId"):
                 print("[WARN] 尚未在 Edge/Chrome 扩展中绑定 Gemini 标签页，作业已在队列等待！", file=sys.stderr)
+            if (
+                mode == "ide"
+                and st.get("ide_dedicated_window", True)
+                and not args.in_current_window
+                and not args.keep_round
+                and (args.executor or cfg.get("default_executor", "agy")) == "agy"
+            ):
+                try:
+                    wres = _api(
+                        cfg,
+                        "POST",
+                        "/api/ctl/ide-launch-worker",
+                        {
+                            "target_dir": target_dir,
+                            "completion_seq": res.get("completion_seq", 0),
+                            "reason": "send_new_chain",
+                        },
+                    )
+                    res["ide_worker_conv_id"] = wres.get("conversation_id", "")
+                except RuntimeError as wexc:
+                    res["ide_worker_conv_id"] = ""
+                    res["ide_worker_error"] = str(wexc)
+                    print(f"[WARN] 自动开启专属 IDE 执行窗失败（将退回当前窗口 wait-event）: {wexc}", file=sys.stderr)
         except Exception:
             pass
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -400,6 +424,7 @@ def main() -> int:
     p_send.add_argument("--offline-queue", action="store_true", help="Write to pending queue if daemon is offline")
     p_send.add_argument("--no-autostart", action="store_true", help="Do not auto-start daemon if offline")
     p_send.add_argument("--new-chat", action="store_true", help="Open a fresh Gemini chat before sending")
+    p_send.add_argument("--in-current-window", action="store_true", help="In IDE mode, run loop in current conversation instead of launching a dedicated worker window")
     p_send.add_argument("--wait", action="store_true", help="Block until auto-relay chain finishes or pauses")
     p_send.add_argument("--wait-timeout", type=int, default=600, help="Timeout seconds for --wait")
 

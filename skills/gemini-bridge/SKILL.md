@@ -23,26 +23,28 @@ description: 通用跨端自动桥梁 v2（Antigravity / DSH 双端通用）：�
      py -3 "$HOME\.gemini\bridge-tools\bridge_ctl.py" send --target "<当前工作区或指定目录>" --attach "<可选文件>" -m "<用户的需求>"
      ```
    - 若用户明确说“用 DSH 执行”，加 `--executor dsh`。
-   - **自动闭环回告 / IDE 同窗接单（统一用 `wait-event`）**：发单成功后，从返回 JSON 中读取 `completion_seq`，**立刻追加一个非阻塞后台等待任务**（在 AGY 中调用 `run_command`，设 `WaitMsBeforeAsync=500`, `IsDaemon=False`, `NotificationTimeoutSeconds=1800`）：
-     ```powershell
-     py -3 "$HOME\.gemini\bridge-tools\bridge_ctl.py" wait-event --since-seq <completion_seq> --timeout 1800
-     ```
-     随后先简短回复用户「已发往网页端并挂好后台监听」。后台任务退出唤醒对话时按退出码处理：
-     - **退出码 `10`（`ide` 同窗闭环模式，有新任务单 `READY_FOR_IDE`）**：
-       1. 立即执行 `bridge_ctl.py ide-claim <task_id>`；
-       2. 在**当前同一个 IDE 窗口**里读取 `ide_pending_task.task_file`，原生使用 `edit_file`/`write_file` 落地改动、跑验收测试、写回执到 `02-outbox_from_agy/<task_id>-receipt.md` 并归档；
-       3. 执行 `bridge_ctl.py ide-submit <task_id>`（会自动计算本窗口 `transcript.jsonl` 净上下文水位、刷新快照推回网页端）；
-       4. 根据 `ide-submit` 返回的 `next_action`：
-          - `"wait_next"`：立即再次挂后台 `bridge_ctl.py wait-event --since-seq <completion_seq> --timeout 1800` 等下一轮；
-          - `"handoff_done"`：已达到窗口净水位/轮次上限并自动创建接力窗口 A2（`handoff_conv_id`），汇报交接成功并结束本窗口闭环，不再挂 `wait-event`；
-          - `"stopped_or_done"`：直接向用户播报阶段结果。
-     - **退出码 `0` / `2`**：直接按返回 JSON（`outcome`、`last_completion.summary`、`pause_reason`、`pending_approval`）把结果或待审批项简洁播报给用户。
+   - **自动闭环回告与 IDE 专属执行窗分工**：
+     - 发单成功后，检查返回 JSON 中的 `completion_seq` 与 `ide_worker_conv_id`：
+       - **若返回了非空 `ide_worker_conv_id`（`ide` 专属执行窗已自动在侧边栏拉起）或当前为 `cli` 模式**：主窗口**只需挂 `bridge_ctl.py wait`**（不抢领单，主窗口自由），设 `WaitMsBeforeAsync=500`, `IsDaemon=False`, `NotificationTimeoutSeconds=1800`：
+         ```powershell
+         py -3 "$HOME\.gemini\bridge-tools\bridge_ctl.py" wait --since-seq <completion_seq> --timeout 1800
+         ```
+         随后简短回复用户「已发往网页端并开启专属 IDE 执行窗（或后台 CLI），全部跑完或需拍板时自动回报」。
+       - **若在专属执行窗 W1/W2 内（或显式加了 `--in-current-window`）**：挂 `bridge_ctl.py wait-event --since-seq <completion_seq> --timeout 1800`。唤醒后若输出 JSON `outcome == "ready_for_ide"`（`READY_FOR_IDE`）：
+         1. 立即执行 `bridge_ctl.py ide-claim <task_id>`；
+         2. 在本执行窗口内读取 `ide_pending_task.task_file`，原生使用 `edit_file`/`write_file` 落地改动、跑验收测试、写回执到 `02-outbox_from_agy/<task_id>-receipt.md` 并归档；
+         3. 执行 `bridge_ctl.py ide-submit <task_id>`（自动计算本窗口 `transcript.jsonl` 净上下文水位、刷新快照推回网页端）；
+         4. 根据 `ide-submit` 返回的 `next_action`：
+            - `"wait_next"`：继续在本窗口挂下一个 `bridge_ctl.py wait-event --since-seq <completion_seq> --timeout 1800`；
+            - `"handoff_done"`：本窗口上下文/轮次已达阈值并已自动创建接力窗口 W2（`handoff_conv_id`），汇报交接结果并优雅结束本窗口，不再挂 `wait-event`；
+            - `"stopped_or_done"`：直接向用户播报阶段结果。
+     - 当 `wait` / `wait-event` 收到 `done` 或 `paused_human` 时，直接按返回 JSON（`outcome`、`last_completion.summary`、`pause_reason`、`pending_approval`）把结果或待审批项简洁播报给用户。
 
 3. **`/gemini-bridge <子命令>` 快捷运维**
    - `status` → `bridge_ctl.py status`
    - `stop` / `关闭` → `bridge_ctl.py stop`（仅急停队列）或 `bridge_ctl.py down`（停止后台守护进程）
    - `pause` / `resume` / `approve` / `reject` / `rollover` / `test` → 分别执行 `bridge_ctl.py pause | resume --reset-round | approve | reject | rollover | test-web`
-   - `ide` / `同窗` → `bridge_ctl.py mode ide`（切换为当前 IDE 窗口同窗闭环模式，满额自动开接力窗）
+   - `ide` / `专属窗` → `bridge_ctl.py mode ide`（切换为 IDE 专属单执行窗模式：每次任务链只开 1 个专属执行窗，满额自动换窗接力）
    - `cli` / `后台` → `bridge_ctl.py mode cli`（切回静默后台 CLI 缓存复用模式）
    - `watch` / `监控` → `bridge_ctl.py watch`（弹出原地刷新 TUI 进度仪表盘）
    - `wait` / `等完成` → 后台挂 `bridge_ctl.py wait-event --timeout 1800`（`ide` 模式自动唤醒领单，`cli` 模式完成后自动回告）
