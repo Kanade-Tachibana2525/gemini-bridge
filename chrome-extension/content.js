@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const BRIDGE_VER = '2.2.12';
+  const BRIDGE_VER = '2.2.13';
   if (typeof window.__GEMINI_BRIDGE_V2_CLEANUP__ === 'function') {
     try {
       window.__GEMINI_BRIDGE_V2_CLEANUP__();
@@ -332,6 +332,20 @@
     );
   }
 
+  function isSingleAttachmentVisible(att, combinedText) {
+    const full = (att.name || '').toLowerCase();
+    if (full && combinedText.includes(full)) return true;
+    const dotIdx = full.lastIndexOf('.');
+    const stem = dotIdx > 0 ? full.slice(0, dotIdx) : full;
+    const ext = dotIdx > 0 ? full.slice(dotIdx) : '';
+    const head5 = stem.slice(0, Math.min(5, stem.length));
+    const tail4 = stem.slice(-Math.min(4, stem.length));
+    if (!head5 || !combinedText.includes(head5)) return false;
+    if (!tail4 || combinedText.includes(tail4)) return true;
+    if (ext && combinedText.includes(ext)) return true;
+    return combinedText.includes('...') || combinedText.includes('…');
+  }
+
   function hasAttachmentMounted(attachments, editor, baseChips, allowSpinner = true) {
     const expectedCount = (attachments && attachments.length) || 0;
     if (expectedCount === 0) return true;
@@ -347,17 +361,9 @@
     }
     const area = getInputAreaRoot(editor);
     const areaText = ((area && area.innerText) || '').toLowerCase();
-    // Also inspect sibling preview containers directly above the editor
     const parentText = ((area && area.parentElement && area.parentElement.innerText) || '').toLowerCase();
     const combinedText = `${areaText}\n${parentText}`;
-    return attachments.every((att) => {
-      const full = (att.name || '').toLowerCase();
-      if (full && combinedText.includes(full)) return true;
-      const stem = full.replace(/\.[^.]+$/, '');
-      const head = stem.slice(0, Math.min(8, stem.length));
-      const tail = stem.slice(-Math.min(6, stem.length));
-      return Boolean(head && combinedText.includes(head) && (!tail || combinedText.includes(tail)));
-    });
+    return attachments.every((att) => isSingleAttachmentVisible(att, combinedText));
   }
 
   function countAttachmentChips() {
@@ -372,6 +378,7 @@
       'input-area-v2 button[aria-label*="移除"]',
       'input-area-v2 button[aria-label*="删除"]',
       'input-area-v2 button[aria-label*="Remove"]',
+      'input-area-v2 button[aria-label*="Cancel"]',
       'input-container button[aria-label*="移除"]',
       'input-container button[aria-label*="Remove"]',
     ];
@@ -379,6 +386,18 @@
     for (const sel of selectors) {
       const n = document.querySelectorAll(sel).length;
       if (n > maxCount) maxCount = n;
+    }
+    const inputArea = document.querySelector('input-area-v2, .input-area-container');
+    if (inputArea) {
+      let closeBtns = 0;
+      for (const icon of inputArea.querySelectorAll('mat-icon, span.google-symbols')) {
+        const t = (icon.textContent || '').trim().toLowerCase();
+        if (t === 'close' || t === 'cancel') {
+          const btn = icon.closest('button');
+          if (btn && btn.offsetParent !== null) closeBtns += 1;
+        }
+      }
+      if (closeBtns > maxCount) maxCount = closeBtns;
     }
     return maxCount;
   }
@@ -448,10 +467,41 @@
       }
     }
 
+    // Strategy 4: Multi-file per-item paste/drop fallback (some Gemini builds only ingest clipboardData.files[0] per event)
+    if (!attached && attachments.length > 1 && editor) {
+      const target = getInputAreaRoot(editor);
+      for (const att of attachments) {
+        const areaText = ((target && target.innerText) || '').toLowerCase();
+        const parentText = ((target && target.parentElement && target.parentElement.innerText) || '').toLowerCase();
+        if (isSingleAttachmentVisible(att, `${areaText}\n${parentText}`)) {
+          continue;
+        }
+        const singleDt = new DataTransfer();
+        singleDt.items.add(base64ToFile(att));
+        const curChips = countAttachmentChips();
+        try {
+          editor.focus();
+          editor.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: singleDt }));
+          const okOne = await waitForAttachmentMounted([att], editor, curChips, 1200);
+          if (!okOne) {
+            for (const evtName of ['dragenter', 'dragover', 'drop']) {
+              target.dispatchEvent(new DragEvent(evtName, { bubbles: true, cancelable: true, dataTransfer: singleDt }));
+            }
+            await waitForAttachmentMounted([att], editor, curChips, 1400);
+          }
+        } catch (err) {
+          console.warn('[Bridge] per-file upload fallback:', err);
+        }
+        await sleep(300);
+      }
+      attached = await waitForAttachmentMounted(attachments, editor, baseChips, 1800);
+    }
+
     if (!attached) {
+      const diagArea = ((getInputAreaRoot(editor) && getInputAreaRoot(editor).innerText) || '').replace(/\s+/g, ' ').slice(0, 120);
       throw {
         event: 'attachment_failed',
-        detail: `附件 (${attachments.map((a) => a.name).join(', ')}) 未能在 Gemini 输入区挂载成功，已中止发信防误判。`,
+        detail: `附件 (${attachments.map((a) => a.name).join(', ')}) 未能在 Gemini 输入区挂载成功，已中止发信防误判。(chips=${countAttachmentChips()}/${baseChips}, area="${diagArea}")`,
       };
     }
 

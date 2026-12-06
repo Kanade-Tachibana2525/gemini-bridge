@@ -38,7 +38,7 @@ flowchart LR
 - **0 Token 按需反查（`BRIDGE_FETCH`）**：网页端发现缺少上下文时可按需申请读取本机文件，严格受 `fetch_allowed_roots` 白名单保护，自动脱敏密钥并隔离同名跨目录文件。
 - **上下文自动换窗接力**：实时追踪网页端轮次与估算 Token 水位；逼近上限时通过 `[[[BRIDGE_HANDOFF]]]` 主动压缩交接，遇到网页端上下文溢出提示时自动应急打包并新开会话无缝续跑。
 - **静态安全审计门禁**：常规改代码、跑测试、构建全自动闭环；命中删除（`rm -rf`/`Remove-Item -Recurse`）、`git push` / `git reset --hard`、`.env`/凭据修改、系统目录操作、远程管道执行、`requires_human: true` 或轮次上限时强制暂停，等待用户 `approve` / `reject` 拍板。
-- **Edge / Chrome MV3 扩展（`v2.2.12`）**：支持多策略文件上传与防重传校验、生成结束后非侵入式代码块折叠、`WAITING_WEB` 断联自愈采单看门狗、浏览器原生通知（`chrome.notifications`）、状态徽标（含 `IDE` 待领单提示）与一键启停/审批/重置轮次/新本地会话按钮。
+- **Edge / Chrome MV3 扩展（`v2.2.13`）**：支持多策略文件上传与防重传校验、生成结束后非侵入式代码块折叠、`WAITING_WEB` 断联自愈采单看门狗、浏览器原生通知（`chrome.notifications`）、状态徽标（含 `IDE` 待领单提示）与一键启停/审批/重置轮次/新本地会话按钮。
 - **原地刷新 TUI 进度仪表盘（`watch_bridge.ps1`）**：零闪烁 ANSI 仪表盘，实时展示 6 步流水线状态、动态耗时、Worker 进程 CPU/内存活性、轮次与上下文水位条、实时改动文件雷达以及增量事件日志流。
 
 ### 运行环境
@@ -133,7 +133,7 @@ flowchart LR
 - **0-Token On-Demand `BRIDGE_FETCH`**: Web Gemini can request additional local files on demand, strictly restricted to `fetch_allowed_roots` with automatic secret redaction and collision isolation.
 - **Automatic Context Rollover**: Monitors web session turns & estimated token budget; proactively compresses state via `[[[BRIDGE_HANDOFF]]]` or reactively recovers from web context-overflow prompts into a fresh chat automatically.
 - **Static Security Gate**: Auto-runs routine edits, builds, and tests; intercepts destructive commands (`git push`, `git reset --hard`, recursive delete, `.env`/secret edits, system paths, remote pipe execution, `requires_human: true`, or round limits) and pauses for explicit human approval (`approve` / `reject`).
-- **Edge/Chrome MV3 Extension (`v2.2.12`)**: Supports multi-strategy file upload with duplicate-upload guard, post-generation non-invasive code-block folding, `WAITING_WEB` self-healing auto-collect watchdog, native browser notifications (`chrome.notifications`), status badges (`IDE` / `RUN` / `OK` / `!`), and one-click controls.
+- **Edge/Chrome MV3 Extension (`v2.2.13`)**: Supports multi-strategy file upload with duplicate-upload guard, post-generation non-invasive code-block folding, `WAITING_WEB` self-healing auto-collect watchdog, native browser notifications (`chrome.notifications`), status badges (`IDE` / `RUN` / `OK` / `!`), and one-click controls.
 - **In-Place TUI Dashboard (`watch_bridge.ps1`)**: Flicker-free ANSI dashboard showing the 6-stage pipeline, live elapsed timer, worker CPU/RAM activity, context budget bars, real-time modified-file radar, and incremental daemon event stream.
 
 ### Requirements
@@ -176,7 +176,7 @@ Copy [skills/gemini-bridge/SKILL.md](skills/gemini-bridge/SKILL.md) into your ag
 | `pack_context.py` | Zero-token desensitized context packer with symlink guard & semantic SHA-256 dedupe / 脱敏上下文打包与语义去重 |
 | `watch_bridge.ps1` | In-place ANSI TUI live progress dashboard / 原地刷新实时进度仪表盘 |
 | `start_bridge.ps1` / `stop_bridge.ps1` | Daemon startup & graceful shutdown scripts / 守护进程优雅启停脚本 |
-| `chrome-extension/` | Edge/Chrome MV3 relay extension (`v2.2.12`) / 浏览器中继扩展 |
+| `chrome-extension/` | Edge/Chrome MV3 relay extension (`v2.2.13`) / 浏览器中继扩展 |
 | `docs/CLOUD_GEM_PROMPT.md` | Cloud-side v2.2 Plan-Only protocol prompt / 云端协议提示词 |
 | `skills/gemini-bridge/SKILL.md` | Slash-command skill definition for AGY / DSH / 双端 Skill 定义 |
 | `test_bridge_v2.py` | 20 automated unit & integration tests (25 scenarios, JS syntax, Python compile, PowerShell AST) / 全量回归测试套件 |

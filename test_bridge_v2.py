@@ -1084,11 +1084,11 @@ forbidden:
             self.assertTrue(log2.is_file(), "Expected daemon.log.2 to be retained after multiple rotations")
             self.assertLessEqual(log0.stat().st_size, 1024, "Active daemon.log size should remain bounded")
 
-    # Scenario 24: Extension 2.2.12 version/routing consistency & PowerShell AST syntax validation
+    # Scenario 24: Extension 2.2.13 version/routing consistency & PowerShell AST syntax validation
     def test_24_extension_version_routing_and_ps1_ast(self) -> None:
         mf = json.loads((EXT_DIR / "manifest.json").read_text(encoding="utf-8"))
         version = mf["version"]
-        self.assertEqual(version, "2.2.12")
+        self.assertEqual(version, "2.2.13")
 
         content_js = (EXT_DIR / "content.js").read_text(encoding="utf-8")
         bg_js = (EXT_DIR / "background.js").read_text(encoding="utf-8")
