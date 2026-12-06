@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const BRIDGE_VER = '2.2.10';
+  const BRIDGE_VER = '2.2.11';
   if (typeof window.__GEMINI_BRIDGE_V2_CLEANUP__ === 'function') {
     try {
       window.__GEMINI_BRIDGE_V2_CLEANUP__();
@@ -444,42 +444,55 @@
   }
 
   async function setPromptText(editor, prompt) {
-    editor.focus();
-    if (editor.tagName.toLowerCase() === 'textarea') {
-      editor.value = prompt;
-      editor.dispatchEvent(new Event('input', { bubbles: true }));
+    const liveEditor = (editor && editor.isConnected ? editor : findEditor()) || editor;
+    liveEditor.focus();
+    if (liveEditor.tagName.toLowerCase() === 'textarea') {
+      liveEditor.value = prompt;
+      liveEditor.dispatchEvent(new Event('input', { bubbles: true }));
+      liveEditor.dispatchEvent(new Event('change', { bubbles: true }));
       return;
     }
 
     // Clear existing editor contents cleanly
     const sel = window.getSelection();
     const range = document.createRange();
-    range.selectNodeContents(editor);
+    range.selectNodeContents(liveEditor);
     sel.removeAllRanges();
     sel.addRange(range);
     document.execCommand('delete', false, null);
+    await sleep(60);
 
-    // Construct explicit <p> blocks for reliable multi-line Quill input (never truncates newlines)
-    editor.textContent = '';
-    const lines = prompt.replace(/\r\n/g, '\n').split('\n');
-    const frag = document.createDocumentFragment();
-    for (const line of lines) {
-      const p = document.createElement('p');
-      if (line.length === 0) {
-        p.appendChild(document.createElement('br'));
-      } else {
-        p.textContent = line;
+    // Strategy 1 (preferred for brand-new /app Quill editor): native insertText triggers Quill delta & Angular Send button
+    const normalized = prompt.replace(/\r\n/g, '\n');
+    let inserted = false;
+    try {
+      liveEditor.focus();
+      inserted = document.execCommand('insertText', false, normalized);
+    } catch {
+      inserted = false;
+    }
+
+    // Strategy 2 fallback: explicit <p> blocks + input/change events
+    const curLen = (liveEditor.innerText || '').trim().length;
+    if (!inserted || curLen < Math.min(normalized.trim().length, 16)) {
+      liveEditor.textContent = '';
+      liveEditor.classList.remove('ql-blank');
+      const lines = normalized.split('\n');
+      const frag = document.createDocumentFragment();
+      for (const line of lines) {
+        const p = document.createElement('p');
+        if (line.length === 0) {
+          p.appendChild(document.createElement('br'));
+        } else {
+          p.textContent = line;
+        }
+        frag.appendChild(p);
       }
-      frag.appendChild(p);
+      liveEditor.appendChild(frag);
+      liveEditor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: normalized }));
+      liveEditor.dispatchEvent(new Event('change', { bubbles: true }));
     }
-    editor.appendChild(frag);
-    editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: prompt }));
-
-    // Fallback to execCommand if Quill cleared DOM
-    if ((editor.innerText || '').trim().length < Math.min(prompt.trim().length, 16)) {
-      document.execCommand('insertText', false, prompt);
-    }
-    await sleep(300);
+    await sleep(350);
   }
 
   async function waitForAttachmentUploadsSettled(maxWaitMs = 15000) {
@@ -501,20 +514,35 @@
     }
   }
 
-  async function clickSend(editor) {
+  async function clickSend(editor, prevRespCount = 0) {
     await waitForAttachmentUploadsSettled(15000);
+    let lastDiag = '';
     for (let attempt = 0; attempt < 5; attempt += 1) {
+      const curEd = findEditor() || editor;
       if (attempt > 0) {
         await waitForAttachmentUploadsSettled(6000);
         try {
-          editor.focus();
-          editor.dispatchEvent(new Event('input', { bubbles: true }));
+          if (curEd && curEd.isConnected) {
+            curEd.focus();
+            // Nudge Quill/Angular dirty state by inserting & removing a trailing space if button was still disabled
+            const sel = window.getSelection();
+            const r = document.createRange();
+            r.selectNodeContents(curEd);
+            r.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(r);
+            document.execCommand('insertText', false, ' ');
+            document.execCommand('delete', false, null);
+            curEd.dispatchEvent(new Event('input', { bubbles: true }));
+          }
         } catch {}
       }
       const start = Date.now();
       let clicked = false;
+      let btnSeen = null;
       while (Date.now() - start < 10000) {
         const btn = findSendButton();
+        btnSeen = btn;
         if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
           if (attempt >= 2) {
             btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
@@ -526,23 +554,27 @@
         }
         await sleep(250);
       }
-      if (!clicked) {
-        editor.focus();
-        editor.dispatchEvent(
+      if (!clicked && curEd && curEd.isConnected) {
+        curEd.focus();
+        curEd.dispatchEvent(
           new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true })
         );
       }
       await sleep(1400);
-      const stillHasText = ((editor.innerText || editor.value || '').trim().length > 0);
-      if (!stillHasText || isGenerating()) {
+      const afterEd = findEditor();
+      const textLen = afterEd && afterEd.isConnected ? (afterEd.innerText || afterEd.value || '').trim().length : 0;
+      const respCount = getResponseContainers().length;
+      lastDiag = `clicked=${clicked}, btn=${Boolean(btnSeen)}, disabled=${btnSeen ? Boolean(btnSeen.disabled || btnSeen.getAttribute('aria-disabled') === 'true') : 'none'}, textLen=${textLen}`;
+      if (textLen === 0 || isGenerating() || respCount > prevRespCount) {
         return true;
       }
       // Attachments may still be finalizing on a brand-new chat; retry send after short settle
-      await sleep(1600);
+      await sleep(1500);
     }
-    const finalStillHasText = ((editor.innerText || editor.value || '').trim().length > 0);
-    if (finalStillHasText && !isGenerating()) {
-      throw { event: 'dom_error', detail: '多次点击发送失败，文本仍滞留在输入框' };
+    const finalEd = findEditor();
+    const finalLen = finalEd && finalEd.isConnected ? (finalEd.innerText || finalEd.value || '').trim().length : 0;
+    if (finalLen > 0 && !isGenerating() && getResponseContainers().length <= prevRespCount) {
+      throw { event: 'dom_error', detail: `多次点击发送失败，文本仍滞留在输入框 (${lastDiag})` };
     }
     return true;
   }
@@ -625,8 +657,9 @@
     const prevCount = existing.length;
     const prevLastEl = existing[existing.length - 1] || null;
     await attachFiles(attachments, editor);
-    await setPromptText(editor, prompt);
-    await clickSend(editor);
+    const liveEditor = (await waitForEditor(8000)) || editor;
+    await setPromptText(liveEditor, prompt);
+    await clickSend(liveEditor, prevCount);
     return waitForResponseComplete(prevCount, prevLastEl);
   }
 
