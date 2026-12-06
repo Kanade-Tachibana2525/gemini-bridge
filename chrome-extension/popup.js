@@ -20,6 +20,7 @@ function showToast(msg, isError = false) {
 const STATUS_ZH = {
   IDLE: '空闲就绪',
   WAITING_WEB: '等待网页端规划',
+  READY_FOR_IDE: '待当前 IDE 窗口领单',
   EXECUTING: '本地执行中',
   PAUSED_HUMAN: '等待人工拍板',
   STOPPED: '已急停',
@@ -105,14 +106,15 @@ function renderState(res) {
   const maxK = Math.round((daemonStatus.max_session_tokens || 400000) / 1000);
   $('contextText').textContent = `${daemonStatus.session_turns || 0}/${daemonStatus.max_session_turns || 12} 轮 · ~${estK}k/${maxK}k tok`;
   $('queueText').textContent = `待发 ${daemonStatus.pending_web_jobs} / 在途 ${daemonStatus.inflight_web_jobs || 0} / 收件箱 ${daemonStatus.inbox_count}`;
-  $('uiModeToggle').checked = (daemonStatus.agy_dispatch_mode || 'cli') === 'ui';
-  $('uiModeLabel').textContent = (daemonStatus.agy_dispatch_mode || 'cli') === 'ui'
-    ? 'IDE 独立新窗口围观（关=同会话缓存复用）'
-    : '同会话缓存复用 CLI（开=IDE 新窗口围观）';
+  const isIde = ['ide', 'ui'].includes((daemonStatus.agy_dispatch_mode || 'cli').toLowerCase());
+  $('uiModeToggle').checked = isIde;
+  $('uiModeLabel').textContent = isIde
+    ? 'IDE 同窗闭环模式（满额自动开接力窗）'
+    : '后台 CLI 缓存复用（开=IDE 同窗闭环）';
 
   if (st === 'PAUSED_HUMAN' || st === 'STOPPED' || daemonStatus.paused) {
     setDot('dot-warn');
-  } else if (st === 'WAITING_WEB' || st === 'EXECUTING') {
+  } else if (st === 'WAITING_WEB' || st === 'EXECUTING' || st === 'READY_FOR_IDE') {
     setDot('dot-run');
   } else {
     setDot('dot-ok');
@@ -205,7 +207,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   $('rolloverBtn').addEventListener('click', () => runAction('rollover'));
 
   $('uiModeToggle').addEventListener('change', async () => {
-    const mode = $('uiModeToggle').checked ? 'ui' : 'cli';
+    const mode = $('uiModeToggle').checked ? 'ide' : 'cli';
     const res = await chrome.runtime.sendMessage({ type: 'POPUP_SET_AGY_MODE', mode });
     showToast(res && res.ok ? `AGY 执行模式已切换为 ${mode.toUpperCase()}` : (res && res.error) || '切换失败', !(res && res.ok));
     await refresh();

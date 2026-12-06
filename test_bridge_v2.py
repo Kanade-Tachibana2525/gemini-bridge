@@ -280,12 +280,11 @@ forbidden:
             r = subprocess.run([sys.executable, "-m", "py_compile", str(TOOLS_DIR / py_name)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, f"py_compile failed for {py_name}: {r.stderr}")
 
-    # Scenario 13: AGY IDE UI mode (ConversationService CreateConversation + GetConversation polling)
-    def test_13_agy_ui_mode_dispatch_and_toggle(self) -> None:
+    # Scenario 13: In-session IDE loop mode (READY_FOR_IDE -> wait-event exit 10 -> ide-claim -> ide-submit -> transcript net-token budget -> auto A1->A2 handoff)
+    def test_13_ide_loop_mode_context_budget_and_auto_handoff(self) -> None:
         from http.server import BaseHTTPRequestHandler
 
-        calls: list[str] = []
-        poll_count = {"n": 0}
+        ls_calls: list[dict] = []
 
         class MockLSHandler(BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
@@ -293,15 +292,10 @@ forbidden:
 
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0") or "0")
-                _ = self.rfile.read(length)
+                raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
                 assert self.headers.get("x-antigravity-csrf-token") == "test-csrf"
-                calls.append(self.path)
-                if self.path.endswith("/CreateConversation"):
-                    resp = {"conversation": {"id": "conv-ui-123", "state": {"runState": "RUN_STATE_RUNNING"}}}
-                else:
-                    poll_count["n"] += 1
-                    st = "RUN_STATE_RUNNING" if poll_count["n"] == 1 else "RUN_STATE_IDLE"
-                    resp = {"conversation": {"id": "conv-ui-123", "state": {"runState": st, "summary": "done ok"}}}
+                ls_calls.append({"path": self.path, "body": json.loads(raw_body)})
+                resp = {"conversation": {"id": "conv-relay-a2", "state": {"runState": "RUN_STATE_RUNNING"}}}
                 raw = json.dumps(resp).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -311,21 +305,132 @@ forbidden:
 
         mock_ls = ThreadingHTTPServer(("127.0.0.1", 0), MockLSHandler)
         ls_port = mock_ls.server_address[1]
-        th = threading.Thread(target=mock_ls.serve_forever, daemon=True)
-        th.start()
+        th_ls = threading.Thread(target=mock_ls.serve_forever, daemon=True)
+        th_ls.start()
         try:
             with tempfile.TemporaryDirectory() as td:
-                ctrl = bd.BridgeController(Path(td) / "bus")
+                td_path = Path(td)
+                bus = td_path / "bus"
+                work = td_path / "work"
+                work.mkdir()
+                (work / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+                # 1) Verify transcript.jsonl net token estimation ignores pre-compact history
+                fake_app_data = td_path / "appdata"
+                tdir = fake_app_data / "brain" / "conv-a1" / ".system_generated" / "logs"
+                tdir.mkdir(parents=True)
+                old_chunk = "A" * 50000
+                new_chunk = "<CONTEXT_SUMMARY>\n" + ("B" * 3500)
+                (tdir / "transcript.jsonl").write_text(old_chunk + "\n" + new_chunk, encoding="utf-8")
+                est = bc.estimate_ide_context_tokens("conv-a1", app_data_dir=fake_app_data)
+                self.assertTrue(est["found"])
+                self.assertGreater(est["total_bytes"], 50000)
+                self.assertLess(est["net_bytes"], 4000)
+                self.assertGreaterEqual(est["est_tokens"], 900)
+                self.assertLessEqual(est["est_tokens"], 1200)
+
+                # 2) Live daemon in `ide` mode (legacy `ui` auto-migrated to `ide`)
+                ctrl = bd.BridgeController(bus)
                 ctrl.agy_ls_address = f"127.0.0.1:{ls_port}"
                 ctrl.agy_csrf_token = "test-csrf"
-                ctrl.cfg["agy_dispatch_mode"] = "ui"
-                task = {"task_id": "20261206-99", "type": "SCRIPT", "meta": {"slug": "ui-demo"}}
-                code, out, err = ctrl._execute_via_agy_ui(task, "hello ui", timeout=30)
-                self.assertEqual(code, 0)
-                self.assertIn("conv-ui-123", out)
-                self.assertEqual(err, "")
-                self.assertTrue(any(c.endswith("/CreateConversation") for c in calls))
-                self.assertTrue(any(c.endswith("/GetConversation") for c in calls))
+                ctrl.cfg["token"] = "ide-token-123"
+                ctrl.cfg["agy_dispatch_mode"] = "ide"
+                ctrl.cfg["max_ide_window_turns"] = 2
+                ctrl.cfg["ide_max_context_tokens"] = 1000
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), bd.make_handler(ctrl))
+                port = srv.server_address[1]
+                ctrl.cfg["port"] = port
+                bc.save_config(ctrl.cfg, bus)
+                th_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+                th_srv.start()
+                try:
+                    # Drop a safe task into inbox and run _process_inbox_once -> must become READY_FOR_IDE (not spawn CLI)
+                    task_md = (
+                        f"---\nid: 20261206-70\nslug: ide-r1\ntype: PLAN\nexecutor: agy\n"
+                        f"target_dir: {str(work).replace(chr(92), '/')}\nauto_continue: true\n---\n# R1\n"
+                    )
+                    (bus / "01-inbox_from_gemini" / "20261206-70-ide-r1.md").write_text(task_md, encoding="utf-8")
+                    ctrl._process_inbox_once()
+                    st = ctrl.get_public_status()
+                    self.assertEqual(st["status"], "READY_FOR_IDE")
+                    self.assertEqual(st["agy_dispatch_mode"], "ide")
+                    self.assertEqual(st["ide_pending_task"]["task_id"], "20261206-70")
+
+                    mock_env = {
+                        **os.environ,
+                        "ANTIGRAVITY_LS_ADDRESS": f"127.0.0.1:{ls_port}",
+                        "ANTIGRAVITY_CSRF_TOKEN": "test-csrf",
+                        "ANTIGRAVITY_PROJECT_ID": "",
+                    }
+
+                    # `bridge_ctl.py wait-event` exits immediately with code 10
+                    wres = subprocess.run(
+                        [sys.executable, str(TOOLS_DIR / "bridge_ctl.py"), "--bus", str(bus), "wait-event", "--timeout", "10", "--poll", "0.2"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        env=mock_env,
+                    )
+                    self.assertEqual(wres.returncode, 10, f"expected exit 10, got {wres.returncode}: {wres.stderr}")
+                    wjson = json.loads(wres.stdout)
+                    self.assertEqual(wjson["outcome"], "ready_for_ide")
+                    self.assertEqual(wjson["ide_pending_task"]["task_id"], "20261206-70")
+
+                    # `ide-claim` transitions to EXECUTING
+                    cres = subprocess.run(
+                        [sys.executable, str(TOOLS_DIR / "bridge_ctl.py"), "--bus", str(bus), "ide-claim", "20261206-70", "--conversation-id", "conv-a1"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        env=mock_env,
+                    )
+                    self.assertEqual(cres.returncode, 0, cres.stderr)
+                    self.assertEqual(ctrl.get_public_status()["status"], "EXECUTING")
+
+                    # Simulate edit + receipt, then `ide-submit` below budget -> stays in same window (`wait_next`), enqueues web job
+                    (work / "app.py").write_text("x = 2\n", encoding="utf-8")
+                    (bus / "02-outbox_from_agy" / "20261206-70-receipt.md").write_text("- 状态: COMPLETED\n", encoding="utf-8")
+                    sres1 = subprocess.run(
+                        [sys.executable, str(TOOLS_DIR / "bridge_ctl.py"), "--bus", str(bus), "ide-submit", "20261206-70", "--conversation-id", "conv-a1", "--est-tokens", "200"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        env=mock_env,
+                    )
+                    self.assertEqual(sres1.returncode, 0, sres1.stderr)
+                    sj1 = json.loads(sres1.stdout)
+                    self.assertEqual(sj1["next_action"], "wait_next")
+                    self.assertFalse(sj1["ide_rollover"])
+                    self.assertEqual(len(ctrl.list_pending_jobs()), 1)
+                    self.assertEqual(len(ls_calls), 0)
+
+                    # Round 2 exceeds token budget -> auto-spawns A2 relay conversation (`handoff_done`)
+                    task_md2 = (
+                        f"---\nid: 20261206-71\nslug: ide-r2\ntype: PLAN\nexecutor: agy\n"
+                        f"target_dir: {str(work).replace(chr(92), '/')}\nauto_continue: true\n---\n# R2\n"
+                    )
+                    (bus / "01-inbox_from_gemini" / "20261206-71-ide-r2.md").write_text(task_md2, encoding="utf-8")
+                    ctrl._process_inbox_once()
+                    ctrl.claim_ide_task("20261206-71", "conv-a1")
+                    (bus / "02-outbox_from_agy" / "20261206-71-receipt.md").write_text("- 状态: COMPLETED\n", encoding="utf-8")
+                    sres2 = subprocess.run(
+                        [sys.executable, str(TOOLS_DIR / "bridge_ctl.py"), "--bus", str(bus), "ide-submit", "20261206-71", "--conversation-id", "conv-a1", "--est-tokens", "1500"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        env=mock_env,
+                    )
+                    self.assertEqual(sres2.returncode, 0, sres2.stderr)
+                    sj2 = json.loads(sres2.stdout)
+                    self.assertTrue(sj2["ide_rollover"])
+                    self.assertEqual(sj2["next_action"], "handoff_done")
+                    self.assertEqual(sj2["handoff_conv_id"], "conv-relay-a2")
+                    self.assertEqual(len(ls_calls), 1)
+                    self.assertTrue(ls_calls[0]["path"].endswith("/CreateConversation"))
+                    self.assertIn("wait-event", ls_calls[0]["body"]["prompt"][0]["text"])
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
         finally:
             mock_ls.shutdown()
             mock_ls.server_close()
@@ -946,11 +1051,11 @@ forbidden:
             self.assertTrue(log2.is_file(), "Expected daemon.log.2 to be retained after multiple rotations")
             self.assertLessEqual(log0.stat().st_size, 1024, "Active daemon.log size should remain bounded")
 
-    # Scenario 24: Extension 2.2.8 version/routing consistency & PowerShell AST syntax validation
+    # Scenario 24: Extension 2.2.9 version/routing consistency & PowerShell AST syntax validation
     def test_24_extension_version_routing_and_ps1_ast(self) -> None:
         mf = json.loads((EXT_DIR / "manifest.json").read_text(encoding="utf-8"))
         version = mf["version"]
-        self.assertEqual(version, "2.2.8")
+        self.assertEqual(version, "2.2.9")
 
         content_js = (EXT_DIR / "content.js").read_text(encoding="utf-8")
         bg_js = (EXT_DIR / "background.js").read_text(encoding="utf-8")

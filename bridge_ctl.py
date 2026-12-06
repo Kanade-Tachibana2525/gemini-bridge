@@ -16,7 +16,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from bridge_common import DEFAULT_BUS_DIR, compute_next_id, ensure_bus_dirs, load_config, mirror_to_drive
+from bridge_common import (
+    DEFAULT_BUS_DIR,
+    compute_next_id,
+    ensure_bus_dirs,
+    estimate_ide_context_tokens,
+    load_config,
+    mirror_to_drive,
+)
 import pack_context
 
 
@@ -160,6 +167,7 @@ def cmd_send(args: argparse.Namespace, bus_dir: Path, cfg: dict[str, Any]) -> in
         res = _api(cfg, "POST", "/api/ctl/enqueue", payload)
         try:
             st = _api(cfg, "GET", "/api/ctl/status")
+            res["agy_dispatch_mode"] = st.get("agy_dispatch_mode", "cli")
             bt = st.get("bound_tab") or {}
             if not bt.get("tabId"):
                 print("[WARN] 尚未在 Edge/Chrome 扩展中绑定 Gemini 标签页，作业已在队列等待！", file=sys.stderr)
@@ -191,8 +199,9 @@ def _wait_until_settled(
     timeout_sec: int,
     since_seq: int | None = None,
     poll_interval: float = 2.0,
+    stop_on_ide_ready: bool = False,
 ) -> int:
-    """Wait until the auto-relay loop emits a new completion/pause event or settles cleanly."""
+    """Wait until the auto-relay loop emits a new completion/pause event, IDE ready task, or settles cleanly."""
     deadline = time.time() + max(5, timeout_sec)
     last_sig = ""
     consecutive_errors = 0
@@ -201,9 +210,10 @@ def _wait_until_settled(
 
     def _summarize(st: dict[str, Any], outcome: str) -> dict[str, Any]:
         return {
-            "ok": outcome in {"done", "round_limit", "settled_idle"},
+            "ok": outcome in {"done", "round_limit", "settled_idle", "ready_for_ide"},
             "outcome": outcome,
             "status": st.get("status"),
+            "agy_dispatch_mode": st.get("agy_dispatch_mode", "cli"),
             "paused": st.get("paused"),
             "pause_reason": st.get("pause_reason", ""),
             "current_round": st.get("current_round"),
@@ -211,6 +221,7 @@ def _wait_until_settled(
             "last_task_id": st.get("last_task_id", ""),
             "completion_seq": st.get("completion_seq", 0),
             "last_completion": st.get("last_completion"),
+            "ide_pending_task": st.get("ide_pending_task"),
             "pending_approval": st.get("pending_approval"),
         }
 
@@ -219,6 +230,9 @@ def _wait_until_settled(
         try:
             init_st = _api(cfg, "GET", "/api/ctl/status")
             baseline_seq = int(init_st.get("completion_seq") or 0)
+            if stop_on_ide_ready and init_st.get("status") == "READY_FOR_IDE" and init_st.get("ide_pending_task"):
+                print(json.dumps(_summarize(init_st, "ready_for_ide"), ensure_ascii=False, indent=2))
+                return 10
             if init_st.get("status") in {"PAUSED_HUMAN", "STOPPED"}:
                 print(json.dumps(_summarize(init_st, "paused_human"), ensure_ascii=False, indent=2))
                 return 2
@@ -249,6 +263,7 @@ def _wait_until_settled(
             or bool(st.get("active_job"))
             or bool(st.get("deferred_after_rollover"))
             or bool(st.get("executing_task"))
+            or bool(st.get("ide_pending_task"))
         )
         if is_busy:
             seen_active = True
@@ -261,6 +276,11 @@ def _wait_until_settled(
         if sig != last_sig:
             print(f"[WAIT] {sig} {st.get('pause_reason', '')}".strip(), file=sys.stderr, flush=True)
             last_sig = sig
+
+        # IDE-loop trigger: audited task is ready for the active IDE conversation to claim & execute
+        if stop_on_ide_ready and cur_status == "READY_FOR_IDE" and st.get("ide_pending_task"):
+            print(json.dumps(_summarize(st, "ready_for_ide"), ensure_ascii=False, indent=2))
+            return 10
 
         # Primary trigger: daemon emitted a new terminal/pause completion event after since_seq
         if cur_seq > baseline_seq:
@@ -390,8 +410,26 @@ def main() -> int:
     p_wait.add_argument("--since-seq", type=int, default=None, help="Completion sequence number returned by send")
     p_wait.add_argument("--timeout", type=int, default=1800, help="Max seconds to wait (default 1800)")
     p_wait.add_argument("--poll", type=float, default=2.0, help="Poll interval seconds (default 2.0)")
-    p_mode = sub.add_parser("mode", help="Switch AGY execution mode: ui (visible IDE tab) or cli (silent background)")
-    p_mode.add_argument("value", choices=["ui", "cli"])
+
+    p_wev = sub.add_parser("wait-event", help="Wait for READY_FOR_IDE task (exit 10), DONE (exit 0), or PAUSED (exit 2)")
+    p_wev.add_argument("--since-seq", type=int, default=None, help="Completion sequence baseline")
+    p_wev.add_argument("--timeout", type=int, default=1800, help="Max seconds to wait (default 1800)")
+    p_wev.add_argument("--poll", type=float, default=1.5, help="Poll interval seconds (default 1.5)")
+
+    p_claim = sub.add_parser("ide-claim", help="Claim the current READY_FOR_IDE task in this IDE conversation")
+    p_claim.add_argument("task_id", nargs="?", default="", help="Optional task ID to verify")
+    p_claim.add_argument("--conversation-id", default="", help="Override ANTIGRAVITY_CONVERSATION_ID")
+
+    p_sub = sub.add_parser("ide-submit", help="Submit finished IDE task receipt, refresh snapshot, and auto-handoff if window near budget")
+    p_sub.add_argument("task_id", nargs="?", default="", help="Task ID that was just executed")
+    p_sub.add_argument("--status", choices=["COMPLETED", "PARTIAL", "FAILED", "BLOCKED", ""], default="", help="Optional explicit status")
+    p_sub.add_argument("--receipt", default="", help="Optional receipt file path")
+    p_sub.add_argument("--conversation-id", default="", help="Override ANTIGRAVITY_CONVERSATION_ID")
+    p_sub.add_argument("--est-tokens", type=int, default=0, help="Override estimated net IDE tokens")
+    p_sub.add_argument("--no-handoff", action="store_true", help="Disable automatic A1->A2 relay conversation creation")
+
+    p_mode = sub.add_parser("mode", help="Switch AGY execution mode: ide (in-session IDE loop) or cli (background cache CLI)")
+    p_mode.add_argument("value", choices=["cli", "ide"])
     sub.add_parser("watch", help="Open live color-coded monitor terminal window")
     p_roll = sub.add_parser("rollover", help="Compress current web session via BRIDGE_HANDOFF and open fresh chat")
     p_roll.add_argument("--message", "-m", default="", help="Optional instruction to run immediately in the new chat")
@@ -454,12 +492,37 @@ def main() -> int:
         return cmd_send(args, bus_dir, cfg)
 
     if args.cmd == "wait":
-        return _wait_until_settled(cfg, args.timeout, since_seq=args.since_seq, poll_interval=args.poll)
+        return _wait_until_settled(cfg, args.timeout, since_seq=args.since_seq, poll_interval=args.poll, stop_on_ide_ready=False)
+
+    if args.cmd == "wait-event":
+        return _wait_until_settled(cfg, args.timeout, since_seq=args.since_seq, poll_interval=args.poll, stop_on_ide_ready=True)
 
     try:
         _sync_agy_session(cfg)
         if args.cmd == "status":
             res = _api(cfg, "GET", "/api/ctl/status")
+        elif args.cmd == "ide-claim":
+            cid = (args.conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+            res = _api(cfg, "POST", "/api/ctl/ide-claim", {"task_id": args.task_id, "conversation_id": cid})
+        elif args.cmd == "ide-submit":
+            cid = (args.conversation_id or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+            est_tok = int(args.est_tokens or 0)
+            if est_tok <= 0 and cid:
+                ctx_info = estimate_ide_context_tokens(cid)
+                est_tok = int(ctx_info.get("est_tokens") or 0)
+            res = _api(
+                cfg,
+                "POST",
+                "/api/ctl/ide-submit",
+                {
+                    "task_id": args.task_id,
+                    "status": args.status,
+                    "conversation_id": cid,
+                    "est_tokens": est_tok,
+                    "receipt_path": args.receipt,
+                    "auto_handoff": not args.no_handoff,
+                },
+            )
         elif args.cmd == "mode":
             res = _api(cfg, "POST", "/api/ctl/config", {"agy_dispatch_mode": args.value})
         elif args.cmd == "pause":

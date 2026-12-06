@@ -32,11 +32,13 @@ flowchart LR
 ### 核心特性
 - **本机优先高速总线**：彻底移除云盘中转延迟，采用本地事务队列（`pending` → `inflight` → `sent` / `failed`）+ 零第三方依赖 Python 多线程 HTTP 守护进程（`127.0.0.1:18765`，常量时间 `X-Bridge-Token` 鉴权）。
 - **v2.2 规划先行协议（`type: PLAN`）**：网页端只做问题定位与逐文件精确修改规划，采用抗 Markdown 吞字符的 `[[[BRIDGE_TASK]]]` / `[[[BRIDGE_FETCH]]]` / `[[[BRIDGE_HANDOFF]]]` / `[[[BRIDGE_DONE]]]` / `[[[BRIDGE_END]]]` 协议块，不再吐巨型整文件代码或易炸的 `apply.py`，由本地 Agent 用原生文件编辑工具精准落地。
-- **按项目真实 KV Prompt Cache 复用**：按目标工作区目录自动记忆本地 `agy --conversation <id>` 会话，多轮修复实测 KV Cache 命中率可达 **85%–95%**；支持轮次超限自动轮换，并可在 `cli`（后台缓存复用）与 `ui`（Antigravity IDE 可见侧边栏对话）之间一键切换。
+- **双模执行 & KV 缓存复用（`cli` / `ide`）**：
+  - `cli` 模式：后台按项目目录复用 `agy --conversation <id>`，多轮实测 KV Cache 命中率 **85%–95%**；
+  - `ide` 同窗闭环模式：基于拉模式（`READY_FOR_IDE` → `wait-event` → `ide-claim` → `ide-submit`），**全程在同一个 IDE 对话窗口内原生改代码并展示文件审阅卡片**；实时监测 `transcript.jsonl` 净上下文水位与单窗轮次，满额自动创建接力窗口（A1 → A2）无缝交接。
 - **0 Token 按需反查（`BRIDGE_FETCH`）**：网页端发现缺少上下文时可按需申请读取本机文件，严格受 `fetch_allowed_roots` 白名单保护，自动脱敏密钥并隔离同名跨目录文件。
 - **上下文自动换窗接力**：实时追踪网页端轮次与估算 Token 水位；逼近上限时通过 `[[[BRIDGE_HANDOFF]]]` 主动压缩交接，遇到网页端上下文溢出提示时自动应急打包并新开会话无缝续跑。
 - **静态安全审计门禁**：常规改代码、跑测试、构建全自动闭环；命中删除（`rm -rf`/`Remove-Item -Recurse`）、`git push` / `git reset --hard`、`.env`/凭据修改、系统目录操作、远程管道执行、`requires_human: true` 或轮次上限时强制暂停，等待用户 `approve` / `reject` 拍板。
-- **Edge / Chrome MV3 扩展（`v2.2.8`）**：支持多策略文件上传与防重传校验、生成结束后非侵入式代码块折叠、`WAITING_WEB` 断联自愈采单看门狗、浏览器原生通知（`chrome.notifications`）、状态徽标与一键启停/审批/重置轮次/新本地会话按钮。
+- **Edge / Chrome MV3 扩展（`v2.2.9`）**：支持多策略文件上传与防重传校验、生成结束后非侵入式代码块折叠、`WAITING_WEB` 断联自愈采单看门狗、浏览器原生通知（`chrome.notifications`）、状态徽标（含 `IDE` 待领单提示）与一键启停/审批/重置轮次/新本地会话按钮。
 - **原地刷新 TUI 进度仪表盘（`watch_bridge.ps1`）**：零闪烁 ANSI 仪表盘，实时展示 6 步流水线状态、动态耗时、Worker 进程 CPU/内存活性、轮次与上下文水位条、实时改动文件雷达以及增量事件日志流。
 
 ### 运行环境
@@ -73,8 +75,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File "$HOME\.gemini\bridge-tools\start_
 # 打包目标目录与可选附件并自动发往网页端开启闭环
 py -3 bridge_ctl.py send --target "D:\path\to\project" --attach "data.csv" -m "全面审查架构并修复缺陷"
 
-# 等待任务链完成或触发人工审批（退出码 0 = DONE，2 = PAUSED_HUMAN）
-py -3 bridge_ctl.py wait --timeout 1800
+# 等待任务链事件（退出码 10 = IDE 待领单，0 = DONE，2 = PAUSED_HUMAN）
+py -3 bridge_ctl.py wait-event --timeout 1800
 
 # 查看守护进程与扩展实时状态
 py -3 bridge_ctl.py status
@@ -82,9 +84,9 @@ py -3 bridge_ctl.py status
 # 打开实时 ANSI TUI 进度仪表盘
 py -3 bridge_ctl.py watch
 
-# 切换 AGY 执行模式（cli = 后台同会话缓存复用；ui = IDE 可见对话）
+# 切换 AGY 执行模式（cli = 后台同会话缓存复用；ide = 当前 IDE 同窗闭环 + 满额自动接力换窗）
 py -3 bridge_ctl.py mode cli
-py -3 bridge_ctl.py mode ui
+py -3 bridge_ctl.py mode ide
 
 # 人工审批与运维控制
 py -3 bridge_ctl.py approve
@@ -125,11 +127,13 @@ flowchart LR
 ### Key Features
 - **Local-First High-Speed Bus**: Replaces cloud-drive polling with a local transactional queue (`pending` → `inflight` → `sent` / `failed`) and a zero-dependency Python 3 multi-threaded HTTP daemon (`127.0.0.1:18765`, constant-time `X-Bridge-Token` auth).
 - **v2.2 Plan-Only Protocol (`type: PLAN`)**: Web Gemini acts as the architect—outputting structured Markdown-safe protocol blocks (`[[[BRIDGE_TASK]]]`, `[[[BRIDGE_FETCH]]]`, `[[[BRIDGE_HANDOFF]]]`, `[[[BRIDGE_DONE]]]`, `[[[BRIDGE_END]]]`) with file-by-file modification specs instead of bloated full-file dumps. Local agents apply edits natively.
-- **Per-Project KV Prompt Cache Reuse**: Tracks local `agy --conversation <id>` sessions per target workspace directory so multi-round fixes hit **85%–95%** KV Prompt Cache, with automatic turn-budget rotation and optional visible IDE conversation mode (`cli` / `ui`).
+- **Dual Execution Modes (`cli` / `ide`) & KV Prompt Cache Reuse**:
+  - `cli` mode: background per-project `agy --conversation <id>` reuse hitting **85%–95%** KV Prompt Cache;
+  - `ide` in-session loop mode: pull-based (`READY_FOR_IDE` → `wait-event` → `ide-claim` → `ide-submit`) so multi-round tasks stay inside **one single IDE conversation** with native file-diff review cards; tracks net post-compact tokens from `transcript.jsonl` + turn count and automatically spawns a clean relay conversation (A1 → A2) when approaching budget.
 - **0-Token On-Demand `BRIDGE_FETCH`**: Web Gemini can request additional local files on demand, strictly restricted to `fetch_allowed_roots` with automatic secret redaction and collision isolation.
 - **Automatic Context Rollover**: Monitors web session turns & estimated token budget; proactively compresses state via `[[[BRIDGE_HANDOFF]]]` or reactively recovers from web context-overflow prompts into a fresh chat automatically.
 - **Static Security Gate**: Auto-runs routine edits, builds, and tests; intercepts destructive commands (`git push`, `git reset --hard`, recursive delete, `.env`/secret edits, system paths, remote pipe execution, `requires_human: true`, or round limits) and pauses for explicit human approval (`approve` / `reject`).
-- **Edge/Chrome MV3 Extension (`v2.2.8`)**: Supports multi-strategy file upload with duplicate-upload guard, post-generation non-invasive code-block folding, `WAITING_WEB` self-healing auto-collect watchdog, native browser notifications (`chrome.notifications`), status badges, and one-click controls.
+- **Edge/Chrome MV3 Extension (`v2.2.9`)**: Supports multi-strategy file upload with duplicate-upload guard, post-generation non-invasive code-block folding, `WAITING_WEB` self-healing auto-collect watchdog, native browser notifications (`chrome.notifications`), status badges (`IDE` / `RUN` / `OK` / `!`), and one-click controls.
 - **In-Place TUI Dashboard (`watch_bridge.ps1`)**: Flicker-free ANSI dashboard showing the 6-stage pipeline, live elapsed timer, worker CPU/RAM activity, context budget bars, real-time modified-file radar, and incremental daemon event stream.
 
 ### Requirements
@@ -172,7 +176,7 @@ Copy [skills/gemini-bridge/SKILL.md](skills/gemini-bridge/SKILL.md) into your ag
 | `pack_context.py` | Zero-token desensitized context packer with symlink guard & semantic SHA-256 dedupe / 脱敏上下文打包与语义去重 |
 | `watch_bridge.ps1` | In-place ANSI TUI live progress dashboard / 原地刷新实时进度仪表盘 |
 | `start_bridge.ps1` / `stop_bridge.ps1` | Daemon startup & graceful shutdown scripts / 守护进程优雅启停脚本 |
-| `chrome-extension/` | Edge/Chrome MV3 relay extension (`v2.2.8`) / 浏览器中继扩展 |
+| `chrome-extension/` | Edge/Chrome MV3 relay extension (`v2.2.9`) / 浏览器中继扩展 |
 | `docs/CLOUD_GEM_PROMPT.md` | Cloud-side v2.2 Plan-Only protocol prompt / 云端协议提示词 |
 | `skills/gemini-bridge/SKILL.md` | Slash-command skill definition for AGY / DSH / 双端 Skill 定义 |
 | `test_bridge_v2.py` | 20 automated unit & integration tests (25 scenarios, JS syntax, Python compile, PowerShell AST) / 全量回归测试套件 |

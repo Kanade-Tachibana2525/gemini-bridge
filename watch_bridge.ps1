@@ -155,7 +155,7 @@ function Get-PipelineIndex {
     $inflight = if ($null -ne $St.inflight_web_jobs) { [int]$St.inflight_web_jobs } else { 0 }
     $inbox = if ($null -ne $St.inbox_count) { [int]$St.inbox_count } else { 0 }
 
-    if ($status -eq "EXECUTING") { return 4 }
+    if ($status -eq "EXECUTING" -or $status -eq "READY_FOR_IDE") { return 4 }
     if ($status -eq "WAITING_WEB" -or $inflight -gt 0) {
         if ($round -gt 0) { return 5 }
         return 2
@@ -366,12 +366,13 @@ try {
         $statusRaw = if (-not $online) { "OFFLINE" } elseif ($st) { [string]$st.status } else { "UNKNOWN" }
         $mode = if ($st -and $st.agy_dispatch_mode) { ([string]$st.agy_dispatch_mode).ToUpper() } elseif ($cfg -and $cfg.agy_dispatch_mode) { ([string]$cfg.agy_dispatch_mode).ToUpper() } else { "CLI" }
         $badge = switch ($statusRaw) {
-            "EXECUTING"    { "${CYN}${BOLD} $spin 本地执行中 (EXECUTING) ${RST}" }
-            "WAITING_WEB"  { "${MAG}${BOLD} $spin 云端思考中 (WAITING_WEB) ${RST}" }
-            "PAUSED_HUMAN" { "${RED}${BOLD} ▲ 待人工拍板 (PAUSED) ${RST}" }
-            "STOPPED"      { "${RED}${BOLD} ■ 已急停 (STOPPED) ${RST}" }
-            "IDLE"         { "${GRN}${BOLD} ● 空闲待命 (IDLE) ${RST}" }
-            default        { "${RED}${BOLD} ○ 守护离线 (OFFLINE) ${RST}" }
+            "EXECUTING"     { "${CYN}${BOLD} $spin 本地执行中 (EXECUTING) ${RST}" }
+            "READY_FOR_IDE" { "${CYN}${BOLD} $spin 待 IDE 窗口领单 (READY_FOR_IDE) ${RST}" }
+            "WAITING_WEB"   { "${MAG}${BOLD} $spin 云端思考中 (WAITING_WEB) ${RST}" }
+            "PAUSED_HUMAN"  { "${RED}${BOLD} ▲ 待人工拍板 (PAUSED) ${RST}" }
+            "STOPPED"       { "${RED}${BOLD} ■ 已急停 (STOPPED) ${RST}" }
+            "IDLE"          { "${GRN}${BOLD} ● 空闲待命 (IDLE) ${RST}" }
+            default         { "${RED}${BOLD} ○ 守护离线 (OFFLINE) ${RST}" }
         }
 
         $sb = [System.Text.StringBuilder]::new(4096)
@@ -405,6 +406,14 @@ try {
             $procInfo = if ($wstat) { "${GRN}PID $($wstat.Id)${RST} · CPU ${WHT}$($wstat.CpuSec)s${RST} · RAM ${WHT}$($wstat.MemMB)MB${RST}" } else { "${YEL}子进程启动中…${RST}" }
             & $addLine (" ${CYN}${BOLD}▶ 当前作业${RST}  {0}  ${GRY}| 执行端:${RST} ${WHT}{1}({2})${RST}  ${GRY}| 已耗时:${RST} ${YEL}${BOLD}{3}${RST}" -f (Limit-Text "$tid$slug" 42), $execEnd, $mode, $elapsed)
             & $addLine (" ${GRY}  目标目录:${RST} {0}  ${GRY}| 活性:${RST} {1}" -f (Limit-Text $tdir 48), $procInfo)
+        } elseif ($statusRaw -eq "READY_FOR_IDE") {
+            $pt = $st.ide_pending_task
+            $tid = if ($pt -and $pt.task_id) { $pt.task_id } else { $st.last_task_id }
+            $slug = if ($pt -and $pt.slug) { " · $($pt.slug)" } else { "" }
+            $tdir = if ($pt -and $pt.target_dir) { [string]$pt.target_dir } else { [string]$st.last_target_dir }
+            $elapsed = if ($pt -and $pt.ready_ts) { Format-Duration ($nowEpoch - [double]$pt.ready_ts) } else { "--:--" }
+            & $addLine (" ${CYN}${BOLD}▶ 待 IDE 领单${RST}  {0}  ${GRY}| 已就绪:${RST} ${YEL}${BOLD}{1}${RST}" -f (Limit-Text "$tid$slug" 46), $elapsed)
+            & $addLine (" ${GRY}  目标目录:${RST} {0}  ${GRY}| 提示: 当前 IDE 窗口 wait-event 将自动唤醒执行${RST}" -f (Limit-Text $tdir 44))
         } elseif ($statusRaw -eq "WAITING_WEB") {
             $aj = $st.active_job
             $jid = if ($aj -and $aj.job_id) { $aj.job_id } else { "-" }
@@ -464,9 +473,19 @@ try {
             $tabStr = "${GRN}$($st.bound_tab.browser)#$($st.bound_tab.tabId)${RST} ${GRY}($ageTxt)${RST}"
         }
 
+        $cacheOrIde = if ($mode -eq "IDE" -and $st) {
+            $it = if ($null -ne $st.ide_window_turns) { [int]$st.ide_window_turns } else { 0 }
+            $mit = if ($st.max_ide_window_turns) { [int]$st.max_ide_window_turns } else { 6 }
+            $itok = if ($null -ne $st.ide_est_tokens) { [Math]::Round([double]$st.ide_est_tokens / 1000.0, 0) } else { 0 }
+            $mitok = if ($st.ide_max_context_tokens) { [Math]::Round([double]$st.ide_max_context_tokens / 1000.0, 0) } else { 180 }
+            "IDE窗: ${CYN}${it}/${mit}轮 · ~${itok}k/${mitok}k${RST}"
+        } else {
+            "KV缓存命中: $cacheStr"
+        }
+
         & $addLine "${GRY}${sep}${RST}"
         & $addLine (" 轮次: {0} {1}/{2}   上下文: {3} {4}/{5}轮 · ~{6}k/{7}k tok ({8}%)" -f $roundBar, $curRound, $maxRound, $ctxBar, $sTurns, $maxTurns, $tokK, $maxTokK, $tokPct)
-        & $addLine (" 队列: 待发 ${WHT}{0}${RST} / 在途 ${WHT}{1}${RST} / 收件箱 ${WHT}{2}${RST}   KV缓存命中: {3}   绑定页: {4}" -f $qPending, $qInflight, $qInbox, $cacheStr, $tabStr)
+        & $addLine (" 队列: 待发 ${WHT}{0}${RST} / 在途 ${WHT}{1}${RST} / 收件箱 ${WHT}{2}${RST}   {3}   绑定页: {4}" -f $qPending, $qInflight, $qInbox, $cacheOrIde, $tabStr)
         & $addLine "${GRY}${sep}${RST}"
 
         # 5. Live file radar (during EXECUTING) or recent receipts (when IDLE/WAITING)

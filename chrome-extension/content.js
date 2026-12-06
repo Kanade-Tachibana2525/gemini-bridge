@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const BRIDGE_VER = '2.2.8';
+  const BRIDGE_VER = '2.2.9';
   if (typeof window.__GEMINI_BRIDGE_V2_CLEANUP__ === 'function') {
     try {
       window.__GEMINI_BRIDGE_V2_CLEANUP__();

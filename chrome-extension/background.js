@@ -229,6 +229,9 @@ async function refreshBadgeFromStatus(settings, daemonStatus) {
   const st = daemonStatus.status;
   if (st === 'PAUSED_HUMAN' || st === 'STOPPED' || daemonStatus.paused) {
     await updateBadge('!', '#ef4444');
+  } else if (st === 'READY_FOR_IDE') {
+    await setSessionState({ badgeDoneSeq: 0 });
+    await updateBadge('IDE', '#0ea5e9');
   } else if (st === 'WAITING_WEB' || st === 'EXECUTING') {
     await setSessionState({ badgeDoneSeq: 0 });
     await updateBadge('RUN', '#3b82f6');
@@ -550,7 +553,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       if (type === 'POPUP_SET_AGY_MODE') {
-        const mode = message.mode === 'ui' ? 'ui' : 'cli';
+        const rawMode = String(message.mode || '').toLowerCase();
+        const mode = rawMode === 'ide' || rawMode === 'ui' ? 'ide' : 'cli';
         const res = await daemonFetch(settings, '/api/ctl/config', {
           method: 'POST',
           body: { agy_dispatch_mode: mode },

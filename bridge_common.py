@@ -94,7 +94,9 @@ def default_config(bus_dir: Path) -> dict[str, Any]:
         "token": secrets.token_hex(24),
         "default_executor": "agy",
         "agy_dispatch_mode": "cli",
-        "agy_ui_model": "pro",
+        "agy_ide_model": "pro",
+        "max_ide_window_turns": 6,
+        "ide_max_context_tokens": 180000,
         "reuse_local_session": True,
         "max_local_session_turns": 8,
         "agy_bin": "agy",
@@ -174,6 +176,11 @@ def load_config(bus_dir: Path | None = None) -> dict[str, Any]:
         loaded = {}
     merged = {**defaults, **loaded}
     merged["bus_dir"] = str(root)
+    # Migrate legacy 'ui' (new IDE tab per round) cleanly to 'ide' (in-session IDE loop)
+    if str(merged.get("agy_dispatch_mode") or "").strip().lower() == "ui":
+        merged["agy_dispatch_mode"] = "ide"
+    if "agy_ui_model" in loaded and "agy_ide_model" not in loaded:
+        merged["agy_ide_model"] = loaded["agy_ui_model"] or "pro"
     if not merged.get("token"):
         merged["token"] = secrets.token_hex(24)
     if loaded != merged:
@@ -197,6 +204,41 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def estimate_ide_context_tokens(
+    conversation_id: str,
+    app_data_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Estimate net context tokens used in an Antigravity IDE conversation since its latest /compact.
+    Reads `<appDataDir>/brain/<conversation_id>/.system_generated/logs/transcript.jsonl`."""
+    cid = (conversation_id or "").strip()
+    if not cid:
+        return {"found": False, "total_bytes": 0, "net_bytes": 0, "est_tokens": 0, "path": ""}
+    root = app_data_dir or (Path.home() / ".gemini" / "antigravity")
+    tpath = root / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+    if not tpath.is_file():
+        return {"found": False, "total_bytes": 0, "net_bytes": 0, "est_tokens": 0, "path": str(tpath)}
+    try:
+        raw = tpath.read_bytes()
+    except OSError:
+        return {"found": False, "total_bytes": 0, "net_bytes": 0, "est_tokens": 0, "path": str(tpath)}
+    total_bytes = len(raw)
+    # Find the latest compaction boundary so prior compacted turns are excluded from net context estimate
+    marker_pos = -1
+    for marker in (b"<CONTEXT_SUMMARY>", b"CONTEXT_SUMMARY", b'"/compact"'):
+        idx = raw.rfind(marker)
+        if idx > marker_pos:
+            marker_pos = idx
+    net_bytes = (total_bytes - marker_pos) if marker_pos >= 0 else total_bytes
+    est_tokens = int(net_bytes / 3.5)
+    return {
+        "found": True,
+        "total_bytes": total_bytes,
+        "net_bytes": net_bytes,
+        "est_tokens": est_tokens,
+        "path": str(tpath),
+    }
 
 
 def compute_next_id(bus_dir: Path, date_str: str | None = None) -> str:

@@ -176,6 +176,11 @@ class BridgeController:
             "deferred_after_rollover": None,
             "project_sessions": {},
             "executing_task": None,
+            "ide_pending_task": None,
+            "ide_window_turns": 0,
+            "ide_handoff_seq": 0,
+            "ide_active_conv_id": "",
+            "ide_est_tokens": 0,
             "last_task_id": "",
             "last_target_dir": "",
             "active_job": None,
@@ -196,9 +201,11 @@ class BridgeController:
         if self.state_path.exists():
             try:
                 old = json.loads(self.state_path.read_text(encoding="utf-8"))
-                if old.get("status") in {"EXECUTING", "WAITING_WEB"}:
+                if old.get("status") in {"EXECUTING", "WAITING_WEB", "READY_FOR_IDE"}:
                     old["status"] = "IDLE"
                     old["active_job"] = None
+                    old["ide_pending_task"] = None
+                    old["executing_task"] = None
                 base.update(old)
             except Exception:
                 pass
@@ -356,11 +363,12 @@ class BridgeController:
                 self.state["current_round"] = 0
                 self.state["consecutive_failures"] = 0
                 self.state["fetch_count_this_round"] = 0
-                if self.state["status"] in {"PAUSED_HUMAN", "STOPPED"}:
+                if self.state["status"] in {"PAUSED_HUMAN", "STOPPED", "READY_FOR_IDE"}:
                     self.state["status"] = "IDLE"
                     self.state["paused"] = False
                     self.state["pause_reason"] = ""
                     self.state["pending_approval"] = None
+                    self.state["ide_pending_task"] = None
             if target_dir:
                 self.state["last_target_dir"] = target_dir
 
@@ -397,7 +405,7 @@ class BridgeController:
     def claim_next_web_job(self) -> dict[str, Any] | None:
         with self.lock:
             self.reload_config()
-            if self.state.get("paused") or self.state["status"] in {"PAUSED_HUMAN", "STOPPED", "EXECUTING"}:
+            if self.state.get("paused") or self.state["status"] in {"PAUSED_HUMAN", "STOPPED", "EXECUTING", "READY_FOR_IDE"}:
                 return None
             if self.state.get("active_job"):
                 started = self.state["active_job"].get("dispatched_ts", 0)
@@ -1030,7 +1038,7 @@ class BridgeController:
     def _process_inbox_once(self) -> None:
         with self.lock:
             self.reload_config()
-            if self.state.get("paused") or self.state["status"] in {"PAUSED_HUMAN", "STOPPED", "EXECUTING"}:
+            if self.state.get("paused") or self.state["status"] in {"PAUSED_HUMAN", "STOPPED", "EXECUTING", "READY_FOR_IDE"}:
                 return
 
         tasks = self._scan_inbox_tasks()
@@ -1101,6 +1109,14 @@ class BridgeController:
                     level="warn",
                 )
                 return
+
+        executor = task["executor"] if task["executor"] in {"agy", "dsh"} else self.cfg.get("default_executor", "agy")
+        dispatch_mode = (self.cfg.get("agy_dispatch_mode") or "cli").strip().lower()
+        if dispatch_mode == "ui":
+            dispatch_mode = "ide"
+        if executor == "agy" and dispatch_mode == "ide":
+            self._stage_task_for_ide(task)
+            return
 
         self._execute_task(task)
 
@@ -1313,62 +1329,239 @@ class BridgeController:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
 
-    def _wait_agy_conversation(self, conv_id: str, timeout: int) -> tuple[int, str, str]:
-        deadline = time.time() + timeout
-        seen_running = False
-        last_state = ""
-        time.sleep(2.0)
-        while time.time() < deadline and not self.stop_event.is_set():
-            info = self._agy_conv_api("GetConversation", {"conversationId": conv_id}, timeout=15)
-            cobj = info.get("conversation") or info
-            st = (cobj.get("state") or {}).get("runState", "")
-            if st != last_state:
-                self.log_event("INFO", f"IDE conversation {conv_id[:8]} state -> {st}")
-                last_state = st
-            if st == "RUN_STATE_RUNNING":
-                seen_running = True
-            if st == "RUN_STATE_IDLE" and (seen_running or (time.time() > deadline - timeout + 8)):
-                summary = (cobj.get("state") or {}).get("summary", "")
-                return 0, f"IDE conversation {conv_id} finished (RUN_STATE_IDLE). Summary: {summary}", ""
-            if st == "RUN_STATE_CANCELLING":
-                return 130, f"IDE conversation {conv_id} cancelled by user.", "Cancelled in IDE"
-            time.sleep(2.5)
-        return 124, f"IDE conversation {conv_id} timed out after {timeout}s", "Timeout waiting for RUN_STATE_IDLE"
-
-    def _execute_via_agy_ui(
-        self,
-        task: dict[str, Any],
-        prompt: str,
-        timeout: int,
-    ) -> tuple[int, str, str]:
-        """Create a visible Antigravity IDE conversation (Round 1 per project) and wait until RUN_STATE_IDLE."""
+    def _stage_task_for_ide(self, task: dict[str, Any]) -> None:
+        """In-session IDE loop mode: hold audited task as READY_FOR_IDE for the active IDE conversation to claim."""
         task_id = task["task_id"]
         target_dir = task.get("target_dir") or ""
-        proj_label = Path(target_dir).name if target_dir else (task.get("meta", {}).get("slug") or "workspace")
+        slug = str((task.get("meta") or {}).get("slug") or "")
+        with self.lock:
+            if self.state["status"] == "STOPPED" or self.state.get("paused") or self.stop_event.is_set():
+                return
+            self.state["current_round"] += 1
+            round_num = self.state["current_round"]
+            self.state["fetch_count_this_round"] = 0
+            self.state["last_task_id"] = task_id
+            if target_dir:
+                self.state["last_target_dir"] = target_dir
+            self.state["pending_approval"] = None
+            self.state["pause_reason"] = ""
+            self.state["status"] = "READY_FOR_IDE"
+            self.state["ide_pending_task"] = {
+                "task_id": task_id,
+                "task_file": str(task["path"]),
+                "slug": slug,
+                "type": task.get("type", "PLAN"),
+                "executor": "agy",
+                "target_dir": target_dir,
+                "auto_continue": bool(task.get("auto_continue", True)),
+                "round_num": round_num,
+                "ready_at": _now_iso(),
+                "ready_ts": time.time(),
+            }
+            self._save_state()
+        self.log_event("INFO", f"Round {round_num}: task {task_id} passed audit -> READY_FOR_IDE (in-session IDE loop)")
+
+    def _spawn_ide_handoff_conversation(
+        self,
+        target_dir: str,
+        last_task_id: str,
+        receipt_path: Path,
+        completion_seq: int,
+        reason: str,
+    ) -> str:
+        """Create a fresh relay IDE conversation (A2) that immediately resumes waiting on the same bridge loop."""
+        with self.lock:
+            handoff_seq = int(self.state.get("ide_handoff_seq", 0)) + 1
+            self.state["ide_handoff_seq"] = handoff_seq
+            self._save_state()
+        proj_label = Path(target_dir).name if target_dir else "workspace"
+        ctl_py = str(Path(__file__).resolve().parent / "bridge_ctl.py")
+        bus_str = str(self.bus_dir)
+        handoff_prompt = (
+            f"你正在自动接棒上一个 Antigravity IDE 窗口的 `gemini-bridge` 同窗闭环（接力 #{handoff_seq}，原因：{reason}）。\n"
+            f"- 本机总线：`{bus_str}`\n"
+            f"- 目标目录：`{target_dir or '(见下一轮任务单)'}`\n"
+            f"- 上一轮已完成任务：`{last_task_id}`，回执位于 `{receipt_path}`\n\n"
+            f"请**立即**遵循 `gemini-bridge` Skill 的 `ide` 同窗闭环协议：\n"
+            f"1. 不要重新打包发单（上一轮回执已由守护进程自动推回网页端复核）。\n"
+            f"2. 直接挂载非阻塞后台等待命令（`WaitMsBeforeAsync=500`, `IsDaemon=False`, `NotificationTimeoutSeconds=1800`）：\n"
+            f"   ```powershell\n"
+            f"   py -3 \"{ctl_py}\" --bus \"{bus_str}\" wait-event --since-seq {completion_seq} --timeout 1800\n"
+            f"   ```\n"
+            f"3. 挂起后简要回复「接力窗口 #{handoff_seq} 已就绪，正在等待网页端下一轮任务单或收官信号」即可；唤醒后若退出码为 `10`，按 `ide-claim` → 执行修改与测试 → 写回执归档 → `ide-submit` 继续闭环。"
+        )
         req_body: dict[str, Any] = {
-            "title": f"[Bridge] {proj_label} · {task_id}",
-            "model": self.cfg.get("agy_ui_model", "pro"),
-            "tags": ["gemini-bridge", proj_label],
-            "prompt": [{"text": prompt}],
+            "title": f"[Bridge] {proj_label} · 接力 #{handoff_seq}",
+            "model": self.cfg.get("agy_ide_model") or self.cfg.get("agy_ui_model") or "pro",
+            "tags": ["gemini-bridge", "ide-handoff", proj_label],
+            "prompt": [{"text": handoff_prompt}],
         }
         if self.agy_project_id and self.agy_project_id != "outside-of-project":
             req_body["projectId"] = self.agy_project_id
-
         created = self._agy_conv_api("CreateConversation", req_body, timeout=20)
         conv = created.get("conversation") or {}
-        conv_id = conv.get("id", "")
+        conv_id = str(conv.get("id") or "")
         if not conv_id:
             raise RuntimeError(f"CreateConversation returned no id: {created}")
-
-        # NOTE: IDE ConversationService stores in ~/.gemini/antigravity/conversations (separate from agy CLI store),
-        # so do NOT record IDE conv_id into agy CLI project_sessions.
-        self.log_event("INFO", f"Opened visible Antigravity IDE conversation {conv_id} for {proj_label} ({task_id})")
         with self.lock:
             self.state["last_agy_conversation_id"] = conv_id
-            self.state["executing_task"] = {"task_id": task_id, "conv_id": conv_id, "started_at": _now_iso()}
+            self.state["ide_active_conv_id"] = conv_id
+            self.state["ide_window_turns"] = 0
+            self.state["ide_est_tokens"] = 0
+            self._save_state()
+        self.log_event("INFO", f"Spawned IDE relay conversation {conv_id[:8]} (#{handoff_seq}, reason={reason})")
+        return conv_id
+
+    def claim_ide_task(self, task_id: str, conversation_id: str = "") -> dict[str, Any]:
+        with self.lock:
+            pending = self.state.get("ide_pending_task")
+            if not pending:
+                return {"ok": False, "error": "No task in READY_FOR_IDE state"}
+            if task_id and pending.get("task_id") != task_id:
+                return {"ok": False, "error": f"Pending IDE task is {pending.get('task_id')}, not {task_id}"}
+            tid = str(pending["task_id"])
+            cid = (conversation_id or "").strip()
+            if cid and self.state.get("ide_active_conv_id") != cid:
+                self.state["ide_active_conv_id"] = cid
+                self.state["ide_window_turns"] = 0
+            self.state["status"] = "EXECUTING"
+            self.state["executing_task"] = {
+                "task_id": tid,
+                "slug": pending.get("slug", ""),
+                "executor": "agy",
+                "mode": "ide",
+                "conversation_id": cid,
+                "target_dir": pending.get("target_dir", ""),
+                "started_at": _now_iso(),
+                "started_ts": time.time(),
+            }
+            self._save_state()
+        self.log_event("INFO", f"IDE conversation {cid[:8] or 'active'} claimed task {tid} (Round {pending.get('round_num')})")
+        return {"ok": True, "task": pending, "status": self.get_public_status()}
+
+    def submit_ide_task(
+        self,
+        task_id: str,
+        status_override: str = "",
+        conversation_id: str = "",
+        est_tokens: int = 0,
+        receipt_path_str: str = "",
+        auto_handoff: bool = True,
+    ) -> dict[str, Any]:
+        with self.lock:
+            pending = self.state.get("ide_pending_task") or {}
+            exec_info = self.state.get("executing_task") or {}
+            tid = (task_id or pending.get("task_id") or exec_info.get("task_id") or self.state.get("last_task_id") or "").strip()
+            if not tid:
+                return {"ok": False, "error": "task_id is required"}
+            target_dir = str(pending.get("target_dir") or exec_info.get("target_dir") or self.state.get("last_target_dir") or "")
+            task_type = str(pending.get("type") or "PLAN").upper()
+            auto_continue = bool(pending.get("auto_continue", True))
+            round_num = int(pending.get("round_num") or self.state.get("current_round") or 1)
+            start_ts = float(exec_info.get("started_ts") or pending.get("ready_ts") or time.time())
+            task_file = Path(pending["task_file"]) if pending.get("task_file") else (self.bus_dir / "01-inbox_from_gemini" / f"{tid}.md")
+            cid = (conversation_id or exec_info.get("conversation_id") or self.state.get("ide_active_conv_id") or "").strip()
+            if cid:
+                if self.state.get("ide_active_conv_id") != cid:
+                    self.state["ide_active_conv_id"] = cid
+                    self.state["ide_window_turns"] = 1
+                else:
+                    self.state["ide_window_turns"] = int(self.state.get("ide_window_turns", 0)) + 1
+                self.state["last_agy_conversation_id"] = cid
+            else:
+                self.state["ide_window_turns"] = int(self.state.get("ide_window_turns", 0)) + 1
+            if est_tokens > 0:
+                self.state["ide_est_tokens"] = int(est_tokens)
+            self.state["ide_pending_task"] = None
+            self.state["executing_task"] = None
+            self.state["last_exec_seconds"] = round(max(0.0, time.time() - start_ts), 1)
+            if self.state["status"] == "STOPPED" or self.state.get("paused") or self.stop_event.is_set():
+                self._save_state()
+                return {"ok": True, "next_action": "stopped", "completion_seq": int(self.state.get("completion_seq", 0))}
             self._save_state()
 
-        return self._wait_agy_conversation(conv_id, timeout)
+        receipt_path = Path(receipt_path_str) if receipt_path_str else (self.bus_dir / "02-outbox_from_agy" / f"{tid}-receipt.md")
+        if not receipt_path.is_file():
+            st_lbl = (status_override or "COMPLETED").upper()
+            receipt_path.write_text(
+                f"# {tid} 执行回执（IDE 同窗模式自动补录）\n\n- **执行端**：AGY (IDE)\n- **状态**：{st_lbl}\n- **阻塞 / 待拍板项**：\n- None\n",
+                encoding="utf-8",
+            )
+        self.log_event("INFO", f"Task {tid} finished via AGY(IDE-LOOP) ({time.time() - start_ts:.1f}s, ide_turns={self.state['ide_window_turns']}, est_tok={self.state['ide_est_tokens']})")
+
+        task_stub = {
+            "task_id": tid,
+            "path": task_file,
+            "type": task_type,
+            "auto_continue": auto_continue,
+            "target_dir": target_dir,
+        }
+        outcome = self._finalize_task_execution(
+            task=task_stub,
+            executor="agy",
+            round_num=round_num,
+            start_ts=start_ts,
+            receipt_path=receipt_path,
+            returncode=0 if (status_override or "COMPLETED").upper() != "FAILED" else 1,
+            status_override=status_override,
+        )
+
+        with self.lock:
+            comp_seq = int(self.state.get("completion_seq", 0))
+            ide_turns = int(self.state.get("ide_window_turns", 0))
+            max_ide_turns = int(self.cfg.get("max_ide_window_turns", 6))
+            ide_tok = int(self.state.get("ide_est_tokens", 0))
+            max_ide_tok = int(self.cfg.get("ide_max_context_tokens", 180000))
+
+        if outcome != "enqueued_next":
+            return {
+                "ok": True,
+                "task_id": tid,
+                "outcome": outcome,
+                "next_action": "stopped_or_done",
+                "ide_rollover": False,
+                "handoff_conv_id": "",
+                "completion_seq": comp_seq,
+                "ide_window_turns": ide_turns,
+                "ide_est_tokens": ide_tok,
+            }
+
+        rollover_reasons: list[str] = []
+        if ide_turns >= max_ide_turns:
+            rollover_reasons.append(f"ide_turns={ide_turns}/{max_ide_turns}")
+        if ide_tok >= max_ide_tok:
+            rollover_reasons.append(f"ide_tokens={ide_tok}/{max_ide_tok}")
+        need_ide_rollover = bool(rollover_reasons)
+        handoff_conv_id = ""
+        handoff_error = ""
+        if need_ide_rollover and auto_handoff:
+            try:
+                handoff_conv_id = self._spawn_ide_handoff_conversation(
+                    target_dir=target_dir,
+                    last_task_id=tid,
+                    receipt_path=receipt_path,
+                    completion_seq=comp_seq,
+                    reason=", ".join(rollover_reasons),
+                )
+            except Exception as exc:
+                handoff_error = str(exc)
+                self.log_event("WARN", f"IDE auto-handoff failed ({exc}); staying in current IDE window")
+
+        return {
+            "ok": True,
+            "task_id": tid,
+            "outcome": outcome,
+            "next_action": "handoff_done" if handoff_conv_id else "wait_next",
+            "ide_rollover": need_ide_rollover,
+            "rollover_reason": ", ".join(rollover_reasons),
+            "handoff_conv_id": handoff_conv_id,
+            "handoff_error": handoff_error,
+            "completion_seq": comp_seq,
+            "ide_window_turns": ide_turns,
+            "max_ide_window_turns": max_ide_turns,
+            "ide_est_tokens": ide_tok,
+            "ide_max_context_tokens": max_ide_tok,
+        }
 
     def _execute_task(self, task: dict[str, Any]) -> None:
         task_id = task["task_id"]
@@ -1382,180 +1575,136 @@ class BridgeController:
         stdout_text = ""
         stderr_text = ""
         cmd_desc = ""
-        used_ui = False
-        attached_ui = False
         reused_cache = False
         cache_note = ""
         denied_actions: list[Any] = []
 
-        # Duplicate-spawn guard: if daemon restarted while this exact task's IDE conversation is still running,
-        # attach to it and then fall through into unified receipt/archive/snapshot/enqueue handling!
         with self.lock:
-            prev_exec = self.state.get("executing_task") or {}
-        if prev_exec.get("task_id") == task_id and prev_exec.get("conv_id") and self.agy_ls_address and self.agy_csrf_token:
-            try:
-                info = self._agy_conv_api("GetConversation", {"conversationId": prev_exec["conv_id"]}, timeout=8)
-                cobj = info.get("conversation") or info
-                if (cobj.get("state") or {}).get("runState") == "RUN_STATE_RUNNING":
-                    with self.lock:
-                        self.state["status"] = "EXECUTING"
-                        if self.state.get("current_round", 0) == 0:
-                            self.state["current_round"] = 1
-                        self.state["last_task_id"] = task_id
-                        if target_dir:
-                            self.state["last_target_dir"] = target_dir
-                        round_num = self.state["current_round"]
-                        self._save_state()
-                    self.log_event(
-                        "INFO",
-                        f"Attaching to already-running IDE conversation {prev_exec['conv_id']} for {task_id} (prevented duplicate spawn)",
-                    )
-                    returncode, stdout_text, stderr_text = self._wait_agy_conversation(prev_exec["conv_id"], timeout)
-                    cmd_desc = f"ConversationService/Attach ({prev_exec['conv_id']})"
-                    used_ui = True
-                    attached_ui = True
-            except Exception:
-                pass
+            if self.state["status"] == "STOPPED" or self.state.get("paused") or self.stop_event.is_set():
+                return
+            self.state["status"] = "EXECUTING"
+            self.state["current_round"] += 1
+            self.state["fetch_count_this_round"] = 0
+            self.state["last_task_id"] = task_id
+            if target_dir:
+                self.state["last_target_dir"] = target_dir
+            self.state["pending_approval"] = None
+            self.state["pause_reason"] = ""
+            round_num = self.state["current_round"]
+            self._save_state()
 
-        if not attached_ui:
+        prompt = self._build_executor_prompt(task, executor)
+        reusable_sid = self.get_reusable_local_session(target_dir, executor)
+
+        active_sid = reusable_sid
+        for attempt in range(2):
             with self.lock:
                 if self.state["status"] == "STOPPED" or self.state.get("paused") or self.stop_event.is_set():
                     return
-                self.state["status"] = "EXECUTING"
-                self.state["current_round"] += 1
-                self.state["fetch_count_this_round"] = 0
-                self.state["last_task_id"] = task_id
-                if target_dir:
-                    self.state["last_target_dir"] = target_dir
-                self.state["pending_approval"] = None
-                self.state["pause_reason"] = ""
-                round_num = self.state["current_round"]
-                self._save_state()
-
-            prompt = self._build_executor_prompt(task, executor)
-            dispatch_mode = (self.cfg.get("agy_dispatch_mode") or "cli").lower()
-            reusable_sid = self.get_reusable_local_session(target_dir, executor)
-
-            # UI mode: opens a fresh visible Antigravity IDE sidebar conversation (IDE ConversationService has no append RPC).
-            # CLI mode (recommended for cache reuse): reuses the exact same `agy --conversation <cli_id>` across rounds!
-            if executor == "agy" and dispatch_mode == "ui":
-                self.log_event("INFO", f"Round {round_num}: dispatching {task_id} -> AGY IDE UI mode")
+            cmd, stdin_payload = self.build_executor_cmd(executor, prompt, resume_session_id=active_sid)
+            cmd_desc = str(cmd)
+            if active_sid:
+                self.log_event("INFO", f"Round {round_num}: resuming cached {executor.upper()} session {active_sid[:8]} for {task_id}")
+            else:
+                self.log_event("INFO", f"Round {round_num}: starting fresh {executor.upper()} CLI session for {task_id} (cwd={cwd})")
+            proc: subprocess.Popen[str] | None = None
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(cwd),
+                    stdin=subprocess.PIPE if stdin_payload is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                with self.lock:
+                    self.current_proc = proc
+                    self.state["executing_task"] = {
+                        "task_id": task_id,
+                        "slug": str((task.get("meta") or {}).get("slug") or ""),
+                        "executor": executor,
+                        "mode": "cli",
+                        "target_dir": target_dir,
+                        "pid": proc.pid,
+                        "started_at": _now_iso(),
+                        "started_ts": start_ts,
+                    }
+                    self._save_state()
+                stdout_text, stderr_text = proc.communicate(input=stdin_payload, timeout=timeout)
+                returncode = proc.returncode if proc.returncode is not None else -1
+                stdout_text = stdout_text or ""
+                stderr_text = stderr_text or ""
+            except subprocess.TimeoutExpired:
+                self._terminate_process_tree(proc)
                 try:
-                    returncode, stdout_text, stderr_text = self._execute_via_agy_ui(task, prompt, timeout)
-                    cmd_desc = f"ConversationService/CreateConversation ({self.agy_ls_address})"
-                    used_ui = True
-                except Exception as exc:
-                    self.log_event("WARN", f"AGY IDE UI dispatch unavailable ({exc}); falling back to cache-reusing CLI")
+                    out_part, _ = proc.communicate(timeout=5) if proc else ("", "")
+                except Exception:
+                    out_part = ""
+                returncode = 124
+                stdout_text = out_part or ""
+                stderr_text = f"Execution timed out after {timeout}s"
+                break
+            except Exception as exc:
+                returncode = 127
+                stderr_text = f"Failed to spawn {executor}: {exc}"
+                break
+            finally:
+                with self.lock:
+                    if self.current_proc is proc:
+                        self.current_proc = None
 
-            if not used_ui:
-                active_sid = reusable_sid
-                for attempt in range(2):
-                    with self.lock:
-                        if self.state["status"] == "STOPPED" or self.state.get("paused") or self.stop_event.is_set():
-                            return
-                    cmd, stdin_payload = self.build_executor_cmd(executor, prompt, resume_session_id=active_sid)
-                    cmd_desc = str(cmd)
-                    if active_sid:
-                        self.log_event("INFO", f"Round {round_num}: resuming cached {executor.upper()} session {active_sid[:8]} for {task_id}")
-                    else:
-                        self.log_event("INFO", f"Round {round_num}: starting fresh {executor.upper()} CLI session for {task_id} (cwd={cwd})")
-                    proc: subprocess.Popen[str] | None = None
-                    try:
-                        proc = subprocess.Popen(
-                            cmd,
-                            cwd=str(cwd),
-                            stdin=subprocess.PIPE if stdin_payload is not None else subprocess.DEVNULL,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            text=True,
-                            encoding="utf-8",
-                            errors="replace",
-                        )
-                        with self.lock:
-                            self.current_proc = proc
-                            self.state["executing_task"] = {
-                                "task_id": task_id,
-                                "slug": str((task.get("meta") or {}).get("slug") or ""),
-                                "executor": executor,
-                                "target_dir": target_dir,
-                                "pid": proc.pid,
-                                "started_at": _now_iso(),
-                                "started_ts": start_ts,
-                            }
-                            self._save_state()
-                        stdout_text, stderr_text = proc.communicate(input=stdin_payload, timeout=timeout)
-                        returncode = proc.returncode if proc.returncode is not None else -1
-                        stdout_text = stdout_text or ""
-                        stderr_text = stderr_text or ""
-                    except subprocess.TimeoutExpired:
-                        self._terminate_process_tree(proc)
-                        try:
-                            out_part, _ = proc.communicate(timeout=5) if proc else ("", "")
-                        except Exception:
-                            out_part = ""
-                        returncode = 124
-                        stdout_text = out_part or ""
-                        stderr_text = f"Execution timed out after {timeout}s"
-                        break
-                    except Exception as exc:
-                        returncode = 127
-                        stderr_text = f"Failed to spawn {executor}: {exc}"
-                        break
-                    finally:
-                        with self.lock:
-                            if self.current_proc is proc:
-                                self.current_proc = None
-
-                    with self.lock:
-                        if self.state["status"] == "STOPPED" or self.state.get("paused") or self.stop_event.is_set():
-                            break
-
-                    # If cached session was deleted/invalid, clear and retry once on a fresh CLI session
-                    if (
-                        attempt == 0
-                        and active_sid
-                        and returncode != 0
-                        and re.search(r"not found|no such conversation|unknown conversation|unknown session", stderr_text + "\n" + stdout_text, re.IGNORECASE)
-                    ):
-                        self.log_event("WARN", f"Cached {executor.upper()} session {active_sid[:8]} not found; retrying fresh")
-                        self.clear_local_session(target_dir, executor)
-                        active_sid = ""
-                        continue
-
-                    if executor == "agy":
-                        parsed_out = self.parse_agy_json_output(stdout_text)
-                        raw_denied = parsed_out.get("denied_actions")
-                        if isinstance(raw_denied, list) and raw_denied:
-                            denied_actions = raw_denied
-                        returned_cid = str(parsed_out.get("conversation_id") or active_sid or "")
-                        if returned_cid:
-                            self.record_local_session(target_dir, "agy", returned_cid, increment=True)
-                            with self.lock:
-                                self.state["last_agy_conversation_id"] = returned_cid
-                        if active_sid and returned_cid == active_sid:
-                            reused_cache = True
-                        usage = parsed_out.get("usage") or {}
-                        if usage:
-                            cr = int(usage.get("cache_read_tokens") or 0)
-                            inp = int(usage.get("input_tokens") or 0)
-                            denom = inp + cr if cr > inp else inp
-                            pct = int((cr * 100) / denom) if denom > 0 else 0
-                            cache_note = f", cache_read={cr}/{denom} ({pct}%)"
-                            with self.lock:
-                                self.state["last_cache_pct"] = pct
-                        if parsed_out.get("response"):
-                            stdout_text = str(parsed_out["response"])
-                    elif executor == "dsh":
-                        dsh_sid = self.parse_dsh_session_id(stdout_text, stderr_text)
-                        if dsh_sid:
-                            self.record_local_session(target_dir, "dsh", dsh_sid, increment=True)
-                            if active_sid and dsh_sid == active_sid:
-                                reused_cache = True
-                        elif active_sid:
-                            self.record_local_session(target_dir, "dsh", active_sid, increment=True)
-                        else:
-                            self.log_event("INFO", f"DSH task {task_id} did not emit a reusable session_id; skipping session cache")
+            with self.lock:
+                if self.state["status"] == "STOPPED" or self.state.get("paused") or self.stop_event.is_set():
                     break
+
+            # If cached session was deleted/invalid, clear and retry once on a fresh CLI session
+            if (
+                attempt == 0
+                and active_sid
+                and returncode != 0
+                and re.search(r"not found|no such conversation|unknown conversation|unknown session", stderr_text + "\n" + stdout_text, re.IGNORECASE)
+            ):
+                self.log_event("WARN", f"Cached {executor.upper()} session {active_sid[:8]} not found; retrying fresh")
+                self.clear_local_session(target_dir, executor)
+                active_sid = ""
+                continue
+
+            if executor == "agy":
+                parsed_out = self.parse_agy_json_output(stdout_text)
+                raw_denied = parsed_out.get("denied_actions")
+                if isinstance(raw_denied, list) and raw_denied:
+                    denied_actions = raw_denied
+                returned_cid = str(parsed_out.get("conversation_id") or active_sid or "")
+                if returned_cid:
+                    self.record_local_session(target_dir, "agy", returned_cid, increment=True)
+                    with self.lock:
+                        self.state["last_agy_conversation_id"] = returned_cid
+                if active_sid and returned_cid == active_sid:
+                    reused_cache = True
+                usage = parsed_out.get("usage") or {}
+                if usage:
+                    cr = int(usage.get("cache_read_tokens") or 0)
+                    inp = int(usage.get("input_tokens") or 0)
+                    denom = inp + cr if cr > inp else inp
+                    pct = int((cr * 100) / denom) if denom > 0 else 0
+                    cache_note = f", cache_read={cr}/{denom} ({pct}%)"
+                    with self.lock:
+                        self.state["last_cache_pct"] = pct
+                if parsed_out.get("response"):
+                    stdout_text = str(parsed_out["response"])
+            elif executor == "dsh":
+                dsh_sid = self.parse_dsh_session_id(stdout_text, stderr_text)
+                if dsh_sid:
+                    self.record_local_session(target_dir, "dsh", dsh_sid, increment=True)
+                    if active_sid and dsh_sid == active_sid:
+                        reused_cache = True
+                elif active_sid:
+                    self.record_local_session(target_dir, "dsh", active_sid, increment=True)
+                else:
+                    self.log_event("INFO", f"DSH task {task_id} did not emit a reusable session_id; skipping session cache")
+            break
 
         exec_log = self.bus_dir / "logs" / f"exec_{task_id}_{datetime.now().strftime('%H%M%S')}.log"
         exec_log.write_text(
@@ -1574,7 +1723,7 @@ class BridgeController:
                 return
             self._save_state()
 
-        mode_tag = "CLI-CACHE" if reused_cache else ("UI" if used_ui else "CLI")
+        mode_tag = "CLI-CACHE" if reused_cache else "CLI"
         self.log_event(
             "INFO",
             f"Task {task_id} finished via {executor.upper()}({mode_tag}) exit={returncode} ({time.time() - start_ts:.1f}s{cache_note})",
@@ -1635,13 +1784,36 @@ class BridgeController:
                 f"Task {task_id} wrote receipt but also reported denied_actions: {json.dumps(denied_actions, ensure_ascii=False)}",
             )
 
+        self._finalize_task_execution(
+            task=task,
+            executor=executor,
+            round_num=round_num,
+            start_ts=start_ts,
+            receipt_path=receipt_path,
+            returncode=returncode,
+        )
+
+    def _finalize_task_execution(
+        self,
+        task: dict[str, Any],
+        executor: str,
+        round_num: int,
+        start_ts: float,
+        receipt_path: Path,
+        returncode: int = 0,
+        status_override: str = "",
+    ) -> str:
+        """Shared post-execution finalizer for both CLI and IDE-loop modes."""
+        task_id = task["task_id"]
+        target_dir = task.get("target_dir") or ""
+
         mirror_to_drive(receipt_path, self.bus_dir, self.cfg)
 
         if task["path"].exists():
             bridge_inbox.cmd_archive(self.bus_dir, task_id)
 
         receipt_text = receipt_path.read_text(encoding="utf-8", errors="replace")
-        r_status = self._detect_receipt_status(receipt_text, returncode)
+        r_status = (status_override.upper() if status_override else self._detect_receipt_status(receipt_text, returncode))
 
         # Deterministically refresh target_dir snapshot and dedupe semantically (ignoring '- Generated:' line)
         snaps_dir = self.bus_dir / "03-context_snapshots"
@@ -1675,7 +1847,7 @@ class BridgeController:
 
         with self.lock:
             if self.state["status"] == "STOPPED" or self.state.get("paused") or self.stop_event.is_set():
-                return
+                return "stopped"
             self.approved_tasks.discard(task_id)
             if r_status == "FAILED":
                 self.state["consecutive_failures"] += 1
@@ -1697,7 +1869,7 @@ class BridgeController:
                     task_id=task_id,
                     level="warn",
                 )
-                return
+                return "blocked"
 
             if self.state["consecutive_failures"] >= max_fail:
                 self.state["status"] = "PAUSED_HUMAN"
@@ -1711,7 +1883,7 @@ class BridgeController:
                     task_id=task_id,
                     level="warn",
                 )
-                return
+                return "failed_circuit"
 
             if not task["auto_continue"] or task["type"] == "FINAL":
                 self.state["status"] = "IDLE"
@@ -1724,7 +1896,7 @@ class BridgeController:
                     task_id=task_id,
                     level="info",
                 )
-                return
+                return "done"
 
             if self.state["current_round"] >= max_rounds:
                 self.state["status"] = "IDLE"
@@ -1737,7 +1909,7 @@ class BridgeController:
                     task_id=task_id,
                     level="info",
                 )
-                return
+                return "round_limit"
 
             need_rollover = self._should_proactive_rollover()
             attachments = [str(receipt_path), *updated_snaps]
@@ -1764,6 +1936,7 @@ class BridgeController:
                 )
             self.state["status"] = "IDLE"
             self._save_state()
+            return "enqueued_next"
 
     @staticmethod
     def _detect_receipt_status(text: str, returncode: int) -> str:
@@ -1804,6 +1977,8 @@ class BridgeController:
             self.state["paused"] = True
             self.state["status"] = "STOPPED"
             self.state["active_job"] = None
+            self.state["ide_pending_task"] = None
+            self.state["executing_task"] = None
             self.state["deferred_after_rollover"] = None
             self.state["pause_reason"] = "用户触发急停"
             for folder in (self._pending_dir(), self._inflight_dir()):
@@ -1869,8 +2044,8 @@ class BridgeController:
                 "max_session_tokens": int(self.cfg.get("max_session_chars", 1_200_000)) // 3,
                 "gem_url": self.cfg.get("gem_url", ""),
                 "default_executor": self.cfg.get("default_executor", "agy"),
-                "agy_dispatch_mode": (self.cfg.get("agy_dispatch_mode") or "cli").lower(),
-                "agy_ui_ready": bool(self.agy_ls_address and self.agy_csrf_token),
+                "agy_dispatch_mode": ("ide" if (self.cfg.get("agy_dispatch_mode") or "cli").lower() in {"ide", "ui"} else "cli"),
+                "agy_ide_ready": bool(self.agy_ls_address and self.agy_csrf_token),
                 "reuse_local_session": bool(self.cfg.get("reuse_local_session", True)),
                 "local_sessions_count": len(self.state.get("project_sessions") or {}),
                 "last_agy_conversation_id": self.state.get("last_agy_conversation_id", ""),
@@ -1881,6 +2056,13 @@ class BridgeController:
                 "inflight_web_jobs": inflight_web,
                 "active_job": self.state.get("active_job"),
                 "executing_task": self.state.get("executing_task"),
+                "ide_pending_task": self.state.get("ide_pending_task"),
+                "ide_window_turns": int(self.state.get("ide_window_turns", 0)),
+                "max_ide_window_turns": int(self.cfg.get("max_ide_window_turns", 6)),
+                "ide_est_tokens": int(self.state.get("ide_est_tokens", 0)),
+                "ide_max_context_tokens": int(self.cfg.get("ide_max_context_tokens", 180000)),
+                "ide_handoff_seq": int(self.state.get("ide_handoff_seq", 0)),
+                "ide_active_conv_id": self.state.get("ide_active_conv_id", ""),
                 "deferred_after_rollover": bool(self.state.get("deferred_after_rollover")),
                 "pending_approval": self.state.get("pending_approval"),
                 "bound_tab": self.state.get("bound_tab"),
@@ -2023,16 +2205,41 @@ def make_handler(ctrl: BridgeController):
                         changed = True
                     if "agy_dispatch_mode" in data:
                         mode = str(data["agy_dispatch_mode"]).strip().lower()
-                        if mode in {"cli", "ui"}:
+                        if mode == "ui":
+                            mode = "ide"
+                        if mode in {"cli", "ide"}:
                             ctrl.cfg["agy_dispatch_mode"] = mode
                             changed = True
+                            if mode == "cli" and ctrl.state.get("status") == "READY_FOR_IDE":
+                                ctrl.state["status"] = "IDLE"
+                                ctrl.state["ide_pending_task"] = None
+                                ctrl._save_state()
+                                ctrl.inbox_wake.set()
                             ctrl.log_event("INFO", f"Switched AGY dispatch mode -> {mode.upper()}")
-                    if "agy_ui_model" in data:
-                        ctrl.cfg["agy_ui_model"] = str(data["agy_ui_model"]).strip() or "pro"
+                    if "agy_ide_model" in data or "agy_ui_model" in data:
+                        ctrl.cfg["agy_ide_model"] = str(data.get("agy_ide_model") or data.get("agy_ui_model") or "pro").strip() or "pro"
                         changed = True
                     if changed:
                         save_config(ctrl.cfg, ctrl.bus_dir)
                 self._send_json(HTTPStatus.OK, ctrl.get_public_status())
+                return
+            if path == "/api/ctl/ide-claim":
+                res = ctrl.claim_ide_task(
+                    task_id=str(data.get("task_id") or ""),
+                    conversation_id=str(data.get("conversation_id") or ""),
+                )
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.CONFLICT, res)
+                return
+            if path == "/api/ctl/ide-submit":
+                res = ctrl.submit_ide_task(
+                    task_id=str(data.get("task_id") or ""),
+                    status_override=str(data.get("status") or ""),
+                    conversation_id=str(data.get("conversation_id") or ""),
+                    est_tokens=int(data.get("est_tokens") or 0),
+                    receipt_path_str=str(data.get("receipt_path") or ""),
+                    auto_handoff=bool(data.get("auto_handoff", True)),
+                )
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                 return
             if path == "/api/ctl/agy-session":
                 with ctrl.lock:
@@ -2042,7 +2249,7 @@ def make_handler(ctrl: BridgeController):
                         ctrl.agy_csrf_token = str(data["csrf_token"]).strip()
                     if "project_id" in data:
                         ctrl.agy_project_id = str(data["project_id"] or "").strip()
-                self._send_json(HTTPStatus.OK, {"ok": True, "agy_ui_ready": bool(ctrl.agy_ls_address and ctrl.agy_csrf_token)})
+                self._send_json(HTTPStatus.OK, {"ok": True, "agy_ide_ready": bool(ctrl.agy_ls_address and ctrl.agy_csrf_token)})
                 return
             if path == "/api/ctl/pause":
                 self._send_json(HTTPStatus.OK, ctrl.pause(str(data.get("reason") or "手动暂停")))

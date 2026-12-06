@@ -23,20 +23,29 @@ description: 通用跨端自动桥梁 v2（Antigravity / DSH 双端通用）：�
      py -3 "$HOME\.gemini\bridge-tools\bridge_ctl.py" send --target "<当前工作区或指定目录>" --attach "<可选文件>" -m "<用户的需求>"
      ```
    - 若用户明确说“用 DSH 执行”，加 `--executor dsh`。
-   - **轻量自动回告（默认开启）**：发单成功后，从返回 JSON 中读取 `completion_seq`，**立刻追加一个非阻塞后台等待任务**（在 AGY 中调用 `run_command`，设 `WaitMsBeforeAsync=500`, `IsDaemon=False`, `NotificationTimeoutSeconds=1800`）：
+   - **自动闭环回告 / IDE 同窗接单（统一用 `wait-event`）**：发单成功后，从返回 JSON 中读取 `completion_seq`，**立刻追加一个非阻塞后台等待任务**（在 AGY 中调用 `run_command`，设 `WaitMsBeforeAsync=500`, `IsDaemon=False`, `NotificationTimeoutSeconds=1800`）：
      ```powershell
-     py -3 "$HOME\.gemini\bridge-tools\bridge_ctl.py" wait --since-seq <completion_seq> --timeout 1800
+     py -3 "$HOME\.gemini\bridge-tools\bridge_ctl.py" wait-event --since-seq <completion_seq> --timeout 1800
      ```
-     随后先简短回复用户「已发往网页端并挂好后台回告，跑完或需拍板时会自动通知你」（除非用户明确要求不用等）。当该后台任务退出唤醒对话时，直接按其返回的 JSON（`outcome`、`last_completion.summary`、`pause_reason`、`pending_approval`）把结果或待审批项简洁播报给用户。
+     随后先简短回复用户「已发往网页端并挂好后台监听」。后台任务退出唤醒对话时按退出码处理：
+     - **退出码 `10`（`ide` 同窗闭环模式，有新任务单 `READY_FOR_IDE`）**：
+       1. 立即执行 `bridge_ctl.py ide-claim <task_id>`；
+       2. 在**当前同一个 IDE 窗口**里读取 `ide_pending_task.task_file`，原生使用 `edit_file`/`write_file` 落地改动、跑验收测试、写回执到 `02-outbox_from_agy/<task_id>-receipt.md` 并归档；
+       3. 执行 `bridge_ctl.py ide-submit <task_id>`（会自动计算本窗口 `transcript.jsonl` 净上下文水位、刷新快照推回网页端）；
+       4. 根据 `ide-submit` 返回的 `next_action`：
+          - `"wait_next"`：立即再次挂后台 `bridge_ctl.py wait-event --since-seq <completion_seq> --timeout 1800` 等下一轮；
+          - `"handoff_done"`：已达到窗口净水位/轮次上限并自动创建接力窗口 A2（`handoff_conv_id`），汇报交接成功并结束本窗口闭环，不再挂 `wait-event`；
+          - `"stopped_or_done"`：直接向用户播报阶段结果。
+     - **退出码 `0` / `2`**：直接按返回 JSON（`outcome`、`last_completion.summary`、`pause_reason`、`pending_approval`）把结果或待审批项简洁播报给用户。
 
 3. **`/gemini-bridge <子命令>` 快捷运维**
    - `status` → `bridge_ctl.py status`
    - `stop` / `关闭` → `bridge_ctl.py stop`（仅急停队列）或 `bridge_ctl.py down`（停止后台守护进程）
    - `pause` / `resume` / `approve` / `reject` / `rollover` / `test` → 分别执行 `bridge_ctl.py pause | resume --reset-round | approve | reject | rollover | test-web`
-   - `ui` / `可视化` → `bridge_ctl.py mode ui`（切换为 Antigravity 左侧边栏可见对话模式）
-   - `cli` / `后台` → `bridge_ctl.py mode cli`（切回静默后台无头模式）
-   - `watch` / `监控` → `bridge_ctl.py watch`（弹出彩色实时日志监控窗口）
-   - `wait` / `等完成` → 后台挂 `bridge_ctl.py wait --timeout 1800`（完成或暂停后自动回告当前对话）
+   - `ide` / `同窗` → `bridge_ctl.py mode ide`（切换为当前 IDE 窗口同窗闭环模式，满额自动开接力窗）
+   - `cli` / `后台` → `bridge_ctl.py mode cli`（切回静默后台 CLI 缓存复用模式）
+   - `watch` / `监控` → `bridge_ctl.py watch`（弹出原地刷新 TUI 进度仪表盘）
+   - `wait` / `等完成` → 后台挂 `bridge_ctl.py wait-event --timeout 1800`（`ide` 模式自动唤醒领单，`cli` 模式完成后自动回告）
    - `new-local` / `重置本地会话` → `bridge_ctl.py reset-local`（清空本地缓存会话绑定，下一轮新开 Antigravity 对话）
    - `收信` / `接单` → 直接走下方「动作二」执行 `01-inbox_from_gemini` 中的任务单。
 
