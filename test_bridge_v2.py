@@ -63,6 +63,12 @@ class BridgeV2MultiScenarioTests(unittest.TestCase):
         ])
         parsed = bc.parse_web_reply(raw)
         self.assertEqual(parsed["kind"], "TASK")
+
+        # Setext heading / bold Markdown decoration around standalone markers (e.g. `[[[BRIDGE_TASK]]]\n---` -> `## [[[BRIDGE_TASK]]]`)
+        setext_raw = "## [[[BRIDGE_TASK]]]\nid: 20261206-31\nslug: setext-ok\ntype: PLAN\n# Body\n**[[[/BRIDGE_TASK]]]**\n[[[BRIDGE_END]]]"
+        p_setext = bc.parse_web_reply(setext_raw)
+        self.assertEqual(p_setext["kind"], "TASK")
+        self.assertEqual(p_setext["meta"]["slug"], "setext-ok")
         self.assertEqual(len(parsed["files"]), 1, f"Nested string leaked extra file: {parsed['files']}")
         self.assertEqual(parsed["files"][0]["name"], "20261206-10-test_suite.py")
         self.assertIn("assert 'fake.txt' in sample", parsed["files"][0]["content"])
@@ -78,21 +84,26 @@ class BridgeV2MultiScenarioTests(unittest.TestCase):
 
     # Scenario 3: Collision-free ID reallocation + automatic SHA-256 override when web guesses bad hash
     def test_03_materialize_id_collision_and_bad_sha_override(self) -> None:
+        from datetime import datetime
+
+        today = datetime.now().strftime("%Y%m%d")
+        id1 = f"{today}-01"
+        id2 = f"{today}-02"
         with tempfile.TemporaryDirectory() as td:
             bus = bc.ensure_bus_dirs(Path(td) / "bus")
-            # Pre-occupy 20261206-01 in archive
-            (bus / "99-archive" / "20261206-01").mkdir(parents=True)
+            # Pre-occupy <today>-01 in archive
+            (bus / "99-archive" / id1).mkdir(parents=True)
             reply = "\n".join([
                 "[[[BRIDGE_TASK]]]",
                 "---",
-                "id: 20261206-01",
+                f"id: {id1}",
                 "slug: demo",
-                "attachment: 20261206-01-run.py",
+                f"attachment: {id1}-run.py",
                 "attachment_sha256: deadbeef0000000000000000",
                 "---",
-                "# Run 20261206-01-run.py",
+                f"# Run {id1}-run.py",
                 "[[[/BRIDGE_TASK]]]",
-                '[[[BRIDGE_FILE name="20261206-01-run.py"]]]',
+                f'[[[BRIDGE_FILE name="{id1}-run.py"]]]',
                 "```python",
                 "print('ok')",
                 "```",
@@ -100,11 +111,11 @@ class BridgeV2MultiScenarioTests(unittest.TestCase):
                 "[[[BRIDGE_END]]]",
             ])
             res = bi.materialize_web_reply(bus, reply)
-            self.assertEqual(res["task_id"], "20261206-02")
-            self.assertEqual(res["attachments"][0]["name"], "20261206-02-run.py")
+            self.assertEqual(res["task_id"], id2)
+            self.assertEqual(res["attachments"][0]["name"], f"{id2}-run.py")
             # Verify scanner marks it ready (auto-overrode bogus SHA-256!)
             inbox = bus / "01-inbox_from_gemini"
-            chk = bi.check_attachment(inbox, "20261206-02-run.py", res["meta"]["attachment_sha256"])
+            chk = bi.check_attachment(inbox, f"{id2}-run.py", res["meta"]["attachment_sha256"])
             self.assertEqual(chk["status"], "ready")
 
     # Scenario 4: AGY & DSH CLI command builder order
@@ -318,12 +329,12 @@ forbidden:
 
                 # 1) Verify transcript.jsonl net token estimation ignores pre-compact history
                 fake_app_data = td_path / "appdata"
-                tdir = fake_app_data / "brain" / "conv-worker-w1" / ".system_generated" / "logs"
+                tdir = fake_app_data / "brain" / "conv-a1" / ".system_generated" / "logs"
                 tdir.mkdir(parents=True)
                 old_chunk = "A" * 50000
                 new_chunk = "<CONTEXT_SUMMARY>\n" + ("B" * 3500)
                 (tdir / "transcript.jsonl").write_text(old_chunk + "\n" + new_chunk, encoding="utf-8")
-                est = bc.estimate_ide_context_tokens("conv-worker-w1", app_data_dir=fake_app_data)
+                est = bc.estimate_ide_context_tokens("conv-a1", app_data_dir=fake_app_data)
                 self.assertTrue(est["found"])
                 self.assertGreater(est["total_bytes"], 50000)
                 self.assertLess(est["net_bytes"], 4000)
@@ -408,7 +419,18 @@ forbidden:
                     self.assertEqual(wjson["outcome"], "ready_for_ide")
                     self.assertEqual(wjson["ide_pending_task"]["task_id"], "20261206-70")
 
-                    # `ide-claim` transitions to EXECUTING
+                    # Superseded / intruder worker MUST be rejected by claim exclusivity
+                    bad_claim = subprocess.run(
+                        [sys.executable, str(TOOLS_DIR / "bridge_ctl.py"), "--bus", str(bus), "ide-claim", "20261206-70", "--conversation-id", "conv-stale-old"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        env=mock_env,
+                    )
+                    self.assertNotEqual(bad_claim.returncode, 0)
+                    self.assertIn("superseded", bad_claim.stderr)
+
+                    # Active dedicated worker (`conv-worker-w1`) claims cleanly and transitions to EXECUTING
                     cres = subprocess.run(
                         [sys.executable, str(TOOLS_DIR / "bridge_ctl.py"), "--bus", str(bus), "ide-claim", "20261206-70", "--conversation-id", "conv-worker-w1"],
                         capture_output=True,
@@ -443,7 +465,7 @@ forbidden:
                     )
                     (bus / "01-inbox_from_gemini" / "20261206-71-ide-r2.md").write_text(task_md2, encoding="utf-8")
                     ctrl._process_inbox_once()
-                    ctrl.claim_ide_task("20261206-71", "conv-worker-w1")
+                    self.assertTrue(ctrl.claim_ide_task("20261206-71", "conv-worker-w1")["ok"])
                     (bus / "02-outbox_from_agy" / "20261206-71-receipt.md").write_text("- 状态: COMPLETED\n", encoding="utf-8")
                     sres2 = subprocess.run(
                         [sys.executable, str(TOOLS_DIR / "bridge_ctl.py"), "--bus", str(bus), "ide-submit", "20261206-71", "--conversation-id", "conv-worker-w1", "--est-tokens", "1500"],
@@ -1084,11 +1106,13 @@ forbidden:
             self.assertTrue(log2.is_file(), "Expected daemon.log.2 to be retained after multiple rotations")
             self.assertLessEqual(log0.stat().st_size, 1024, "Active daemon.log size should remain bounded")
 
-    # Scenario 24: Extension 2.2.15 version/routing consistency & PowerShell AST syntax validation
+    # Scenario 24: Extension 2.2.18 version/routing consistency & PowerShell AST syntax validation
     def test_24_extension_version_routing_and_ps1_ast(self) -> None:
         mf = json.loads((EXT_DIR / "manifest.json").read_text(encoding="utf-8"))
         version = mf["version"]
-        self.assertEqual(version, "2.2.15")
+        self.assertEqual(version, "2.2.18")
+        self.assertIn("http://127.0.0.1/*", mf.get("host_permissions", []))
+        self.assertIn("http://localhost/*", mf.get("host_permissions", []))
 
         content_js = (EXT_DIR / "content.js").read_text(encoding="utf-8")
         bg_js = (EXT_DIR / "background.js").read_text(encoding="utf-8")
@@ -1096,6 +1120,11 @@ forbidden:
         popup_js = (EXT_DIR / "popup.js").read_text(encoding="utf-8")
 
         self.assertIn(f"const BRIDGE_VER = '{version}';", content_js)
+        self.assertIn("MAIN_WORLD_SEND", content_js)
+        self.assertIn("MAIN_WORLD_SEND", bg_js)
+        self.assertIn("AbortController", bg_js)
+        self.assertIn("ensurePollAlarm", bg_js)
+        self.assertIn("normalizeEndpoint", bg_js)
         self.assertIn("lastCollapseSig", content_js)
         self.assertIn("chrome.runtime.getManifest().version", bg_js)
         self.assertNotIn("pong.version === '2.2.7'", bg_js)
@@ -1180,6 +1209,216 @@ forbidden:
                 os.environ.pop("GEMINI_BRIDGE_NO_TOAST", None)
             else:
                 os.environ["GEMINI_BRIDGE_NO_TOAST"] = old_no_toast
+
+    # Scenario 26: manual_grab after dom_error clears stale pending job AND unpauses even for FETCH replies
+    def test_26_manual_grab_after_dom_error_unpauses_fetch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bus = root / "bus"
+            work = root / "work"
+            work.mkdir()
+            (work / "readme.md").write_text("hello bridge\n", encoding="utf-8")
+
+            ctrl = bd.BridgeController(bus)
+            ctrl.cfg["cooldown_seconds"] = 0
+            ctrl.cfg["fetch_allowed_roots"] = [str(work)]
+            bc.save_config(ctrl.cfg, bus)
+
+            ctrl.enqueue_web_job(prompt="p1", target_dir=str(work), new_chat=True)
+            dispatched = ctrl.claim_next_web_job()
+            self.assertIsNotNone(dispatched)
+
+            # Simulate send-click dom_error -> requeued to pending + PAUSED_HUMAN
+            ctrl.update_extension_status({
+                "event": "dom_error",
+                "detail": "多次点击发送失败，文本仍滞留在输入框 (test)",
+            })
+            self.assertTrue(ctrl.state["paused"])
+            self.assertEqual(ctrl.state["status"], "PAUSED_HUMAN")
+            self.assertEqual(len(ctrl.list_pending_jobs()), 1)
+
+            # User manually clicked Send and extension manual-grabs a BRIDGE_FETCH reply
+            fetch_reply = (
+                "[[[BRIDGE_FETCH]]]\n"
+                f"target_dir: {work}\n"
+                "paths:\n"
+                "  - readme.md\n"
+                "[[[/BRIDGE_FETCH]]]\n"
+                "[[[BRIDGE_END]]]"
+            )
+            res = ctrl.handle_web_reply({
+                "job_id": "manual-recover-1",
+                "reply_markdown": fetch_reply,
+                "manual_grab": True,
+            })
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["action"], "fetch_enqueued")
+            self.assertFalse(ctrl.state["paused"], "manual_grab FETCH must unpause daemon")
+            self.assertEqual(ctrl.state["status"], "IDLE")
+            self.assertEqual(ctrl.state["pause_reason"], "")
+            # Only the new auto_fetch job should remain in pending (stale dom_error job moved to sent)
+            pending = ctrl.list_pending_jobs()
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(json.loads(pending[0].read_text(encoding="utf-8"))["source"], "auto_fetch")
+
+    def test_auto_ide_model_resolution_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            agy_home = Path(td) / "antigravity"
+            agy_home.mkdir(parents=True)
+            (agy_home / "antigravity_state.pbtxt").write_text(
+                "last_selected_agent_model:  MODEL_PLACEHOLDER_M532\n",
+                encoding="utf-8",
+            )
+            tp = agy_home / "brain" / "conv-main-1" / ".system_generated" / "logs" / "transcript.jsonl"
+            tp.parent.mkdir(parents=True)
+            tp.write_text(
+                '{"step_index":0,"type":"USER_INPUT"}\n'
+                '{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high"}\n',
+                encoding="utf-8",
+            )
+
+            # 1. Explicit config overrides auto detection
+            m, src = bd.resolve_agy_ide_model("flash", caller_conv_id="conv-main-1", agy_home=agy_home)
+            self.assertEqual((m, src), ("flash", "config"))
+
+            # 2. New chain ('auto'): prefers caller conversation's actual model
+            m, src = bd.resolve_agy_ide_model("auto", caller_conv_id="conv-main-1", agy_home=agy_home)
+            self.assertEqual(m, "gemini-4-neon-high")
+            self.assertTrue(src.startswith("caller_conv:"))
+
+            # 3. No caller conv: reads global antigravity_state.pbtxt
+            m, src = bd.resolve_agy_ide_model("auto", caller_conv_id="", agy_home=agy_home)
+            self.assertEqual((m, src), ("MODEL_PLACEHOLDER_M532", "antigravity_state.pbtxt"))
+
+            # 4. Handoff (prefer_global_state=True): prefers antigravity_state.pbtxt over old conv
+            m, src = bd.resolve_agy_ide_model("auto", caller_conv_id="conv-main-1", prefer_global_state=True, agy_home=agy_home)
+            self.assertEqual((m, src), ("MODEL_PLACEHOLDER_M532", "antigravity_state.pbtxt"))
+
+            # 5. Missing both -> fallback to 'pro'
+            m, src = bd.resolve_agy_ide_model("auto", caller_conv_id="missing", agy_home=Path(td) / "empty")
+            self.assertEqual((m, src), ("pro", "fallback_default"))
+
+            # 6. Automatic retry with 'pro' if CreateConversation rejects auto-detected model
+            bus = Path(td) / "bus"
+            ctrl = bd.BridgeController(bus)
+            ctrl.cfg["agy_ide_model"] = "auto"
+            calls: list[str] = []
+
+            def fake_conv_api(method: str, body: dict, timeout: int = 20) -> dict:
+                calls.append(body["model"])
+                if len(calls) == 1:
+                    raise RuntimeError("HTTP 400 invalid model")
+                return {"conversation": {"id": "conv-fallback-ok"}}
+
+            ctrl._agy_conv_api = fake_conv_api  # type: ignore[method-assign]
+            orig_resolve = bd.resolve_agy_ide_model
+            bd.resolve_agy_ide_model = lambda cfg_m, **kw: ("MODEL_PLACEHOLDER_BAD", "antigravity_state.pbtxt")
+            try:
+                cid = ctrl.launch_ide_worker_window(str(td), completion_seq=1, reason="test_fallback")
+            finally:
+                bd.resolve_agy_ide_model = orig_resolve
+            self.assertEqual(cid, "conv-fallback-ok")
+            self.assertEqual(calls, ["MODEL_PLACEHOLDER_BAD", "pro"])
+
+    # Scenario 27: Connection hardening — PNA/CORS headers, Windows exclusive bind, proxy bypass & task matching
+    def test_27_connection_hardening_pna_exclusive_bind_and_proxy_bypass(self) -> None:
+        import bridge_ctl as bctl
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bus = root / "bus"
+            ctrl = bd.BridgeController(bus)
+            server = bd.BridgeHTTPServer(("127.0.0.1", 0), bd.make_handler(ctrl))
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t.start()
+            try:
+                # 1. On Windows, SO_EXCLUSIVEADDRUSE must block a second daemon from dual-binding the same port
+                if os.name == "nt":
+                    self.assertFalse(bd.BridgeHTTPServer.allow_reuse_address)
+                    with self.assertRaises(OSError):
+                        dup = bd.BridgeHTTPServer(("127.0.0.1", port), bd.make_handler(ctrl))
+                        dup.server_close()
+
+                # 2. CORS + Private Network Access (PNA) preflight headers for Chromium/Edge 142+
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                req_opt = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/ctl/status",
+                    method="OPTIONS",
+                    headers={
+                        "Origin": "chrome-extension://abcdefghijklmnop",
+                        "Access-Control-Request-Method": "GET",
+                        "Access-Control-Request-Headers": "X-Bridge-Token",
+                        "Access-Control-Request-Private-Network": "true",
+                    },
+                )
+                with opener.open(req_opt, timeout=3) as resp:
+                    self.assertEqual(resp.status, 204)
+                    self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "chrome-extension://abcdefghijklmnop")
+                    self.assertEqual(resp.headers.get("Access-Control-Allow-Private-Network"), "true")
+                    self.assertIn("X-Bridge-Token", resp.headers.get("Access-Control-Allow-Headers", ""))
+
+                # 3. /api/ping exposes pid + PNA header
+                req_ping = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/ping",
+                    headers={"Origin": "chrome-extension://abcdefghijklmnop"},
+                )
+                with opener.open(req_ping, timeout=3) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Access-Control-Allow-Private-Network"), "true")
+                    body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(body.get("service"), "gemini-bridge-v2")
+                    self.assertEqual(body.get("pid"), os.getpid())
+
+                # 4. bridge_ctl loopback proxy bypass works even when HTTP_PROXY points to a dead proxy and NO_PROXY is cleared
+                cfg = dict(ctrl.cfg)
+                cfg["host"] = "127.0.0.1"
+                cfg["port"] = port
+                old_env = {k: os.environ.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")}
+                try:
+                    os.environ["HTTP_PROXY"] = "http://127.0.0.1:1"
+                    os.environ["HTTPS_PROXY"] = "http://127.0.0.1:1"
+                    os.environ["NO_PROXY"] = ""
+                    os.environ.pop("http_proxy", None)
+                    os.environ.pop("https_proxy", None)
+                    os.environ.pop("no_proxy", None)
+                    self.assertTrue(bctl._daemon_alive(cfg))
+                    st = bctl._api(cfg, "GET", "/api/ctl/status")
+                    self.assertEqual(st.get("status"), "IDLE")
+                finally:
+                    for k, v in old_env.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+
+                # 5. Scheduled-task matching strictly requires matching daemon_py AND bus_dir
+                daemon_py = TOOLS_DIR / "bridge_daemon.py"
+                fake_task = {
+                    "installed": True,
+                    "arguments": f'"{daemon_py.resolve()}" --bus "{bus.resolve()}"',
+                }
+                self.assertTrue(bctl._windows_task_matches(bus, daemon_py, fake_task))
+                self.assertFalse(bctl._windows_task_matches(root / "other_bus", daemon_py, fake_task))
+
+                # 6. Headless stdio redirection recovers cleanly when stdout/stderr are None (pythonw.exe)
+                old_out, old_err = sys.stdout, sys.stderr
+                try:
+                    sys.stdout = None  # type: ignore[assignment]
+                    sys.stderr = None  # type: ignore[assignment]
+                    bd._configure_headless_stdio(bus / "logs")
+                    self.assertIsNotNone(sys.stdout)
+                    self.assertIsNotNone(sys.stderr)
+                finally:
+                    if sys.stdout not in (None, old_out):
+                        sys.stdout.close()
+                    if sys.stderr not in (None, old_err):
+                        sys.stderr.close()
+                    sys.stdout, sys.stderr = old_out, old_err
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":

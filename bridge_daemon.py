@@ -20,11 +20,13 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 import traceback
+import urllib.request
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -61,7 +63,68 @@ class PayloadTooLargeError(Exception):
 
 class BridgeHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows, SO_REUSEADDR allows two processes to dual-bind the exact same port.
+    # Disable it on Windows and enforce SO_EXCLUSIVEADDRUSE so only one daemon can listen.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError, socket.timeout)):
+            return
+        super().handle_error(request, client_address)
+
+
+def _configure_headless_stdio(logs_dir: Path) -> None:
+    """Ensure stdout/stderr are valid UTF-8 streams even under pythonw.exe (where stdio is None)."""
+    try:
+        logs_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        return
+    if sys.stdout is None:
+        try:
+            sys.stdout = (logs_dir / "stdout.log").open("a", encoding="utf-8", errors="replace", buffering=1)
+        except Exception:
+            pass
+    elif hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    if sys.stderr is None:
+        try:
+            sys.stderr = (logs_dir / "stderr.log").open("a", encoding="utf-8", errors="replace", buffering=1)
+        except Exception:
+            pass
+    elif hasattr(sys.stderr, "reconfigure"):
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _probe_existing_bridge_ping(host: str, port: int) -> dict[str, Any] | None:
+    """Check if a Gemini Bridge daemon is already answering /api/ping on host:port (bypassing proxies)."""
+    if port <= 0:
+        return None
+    url = f"http://{host}:{port}/api/ping"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=1.5) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(data, dict) and data.get("service") == "gemini-bridge-v2":
+                    return data
+    except Exception:
+        pass
+    return None
 
 
 def remove_own_pid_file(pid_file: Path, expected_pid: int | str) -> bool:
@@ -120,6 +183,77 @@ forbidden:
 [END PROTOCOL]
 
 """
+
+
+def _read_conv_last_model(conv_id: str, agy_home: Path) -> str:
+    if not conv_id:
+        return ""
+    tp = agy_home / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    if not tp.is_file():
+        return ""
+    try:
+        for line in reversed(tp.read_text(encoding="utf-8", errors="ignore").splitlines()):
+            if '"model"' not in line:
+                continue
+            try:
+                m = json.loads(line).get("model")
+                if isinstance(m, str) and m.strip():
+                    return m.strip()
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return ""
+
+
+def _read_agy_state_selected_model(agy_home: Path) -> str:
+    state_pb = agy_home / "antigravity_state.pbtxt"
+    if not state_pb.is_file():
+        return ""
+    try:
+        m = re.search(
+            r"^\s*last_selected_agent_model\s*:\s*([A-Za-z0-9_.-]+)",
+            state_pb.read_text(encoding="utf-8", errors="ignore"),
+            re.M,
+        )
+        if m:
+            return m.group(1).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def resolve_agy_ide_model(
+    configured_model: str,
+    *,
+    caller_conv_id: str = "",
+    prefer_global_state: bool = False,
+    agy_home: Path | None = None,
+) -> tuple[str, str]:
+    """Resolve model for Antigravity CreateConversation.
+
+    When configured_model is empty or one of ('auto', 'follow', 'inherit'),
+    dynamically follows the user's selected Antigravity model without hardcoding.
+    """
+    raw = (configured_model or "").strip()
+    if raw and raw.lower() not in {"auto", "follow", "inherit"}:
+        return raw, "config"
+    home = agy_home or (Path.home() / ".gemini" / "antigravity")
+    if prefer_global_state:
+        g_model = _read_agy_state_selected_model(home)
+        if g_model:
+            return g_model, "antigravity_state.pbtxt"
+        c_model = _read_conv_last_model(caller_conv_id, home)
+        if c_model:
+            return c_model, f"conv:{caller_conv_id[:8]}"
+    else:
+        c_model = _read_conv_last_model(caller_conv_id, home)
+        if c_model:
+            return c_model, f"caller_conv:{caller_conv_id[:8]}"
+        g_model = _read_agy_state_selected_model(home)
+        if g_model:
+            return g_model, "antigravity_state.pbtxt"
+    return "pro", "fallback_default"
 
 
 def _now_iso() -> str:
@@ -272,7 +406,10 @@ class BridgeController:
         line = f"[{ts}] [{level}] {message}"
         if extra:
             line += " " + json.dumps(extra, ensure_ascii=False)
-        print(line, flush=True)
+        try:
+            print(line, flush=True)
+        except Exception:
+            pass
         with self.lock:
             try:
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -809,14 +946,26 @@ class BridgeController:
                 completed.append(job_id)
                 if len(completed) > 100:
                     del completed[:-100]
-            elif manual_grab and active.get("job_id"):
-                act_jid = str(active["job_id"])
-                self._finalize_inflight_job(act_jid)
-                completed = self.state.setdefault("completed_job_ids", [])
-                if act_jid not in completed:
-                    completed.append(act_jid)
-                    if len(completed) > 100:
-                        del completed[:-100]
+            elif manual_grab:
+                if active.get("job_id"):
+                    act_jid = str(active["job_id"])
+                    self._finalize_inflight_job(act_jid)
+                    completed = self.state.setdefault("completed_job_ids", [])
+                    if act_jid not in completed:
+                        completed.append(act_jid)
+                        if len(completed) > 100:
+                            del completed[:-100]
+                # If paused due to send-click dom_error and user manually sent & grabbed reply, clear stale requeued dom_error job(s)
+                if self.state.get("paused") and "多次点击发送失败" in str(self.state.get("pause_reason") or ""):
+                    for pfile in sorted(self._pending_dir().glob("*.json")):
+                        try:
+                            pdata = json.loads(pfile.read_text(encoding="utf-8"))
+                            if pdata.get("last_retry_reason") == "dom_error":
+                                dest = self._sent_dir() / pfile.name
+                                shutil.move(str(pfile), str(dest))
+                                self.log_event("INFO", f"Cleared stale dom_error pending job {pfile.stem} after manual grab")
+                        except Exception:
+                            pass
             self.state["active_job"] = None
             self.state["continuation_buffer"] = ""
             self.state["continuation_count"] = 0
@@ -826,12 +975,18 @@ class BridgeController:
         raw_log.write_text(combined, encoding="utf-8")
 
         if kind == "HANDOFF":
+            with self.lock:
+                self.state["status"] = "IDLE"
+                self.state["paused"] = False
+                self.state["pause_reason"] = ""
+                self._save_state()
             return self._start_fresh_chat_with_handoff(parsed["summary"], reason="proactive_handoff")
 
         if kind == "DONE":
             summary = parsed.get("summary", "").strip()
             with self.lock:
                 self.state["status"] = "IDLE"
+                self.state["paused"] = False
                 self.state["pause_reason"] = ""
                 self._save_state()
             self.log_event("INFO", f"Web Gemini signaled DONE: {summary[:160]}")
@@ -844,6 +999,11 @@ class BridgeController:
             return {"ok": True, "action": "done", "summary": summary}
 
         if kind == "FETCH":
+            with self.lock:
+                self.state["status"] = "IDLE"
+                self.state["paused"] = False
+                self.state["pause_reason"] = ""
+                self._save_state()
             return self._handle_fetch_request(parsed, fallback_target=job_target, fallback_executor=job_executor)
 
         if kind == "TASK":
@@ -859,6 +1019,7 @@ class BridgeController:
                     self.state["last_target_dir"] = res["meta"]["target_dir"]
                 self.state["status"] = "IDLE"
                 self.state["paused"] = False
+                self.state["pause_reason"] = ""
                 self._save_state()
             self.inbox_wake.set()
             return {"ok": True, "action": "ingested", "task_id": task_id}
@@ -1134,15 +1295,16 @@ class BridgeController:
             if (task_type == "PLAN" or not has_attachments)
             else "1. 请按任务单步骤落地文件/补丁并运行全部校验命令，严格遵守 `forbidden` 禁令；如外挂脚本仅因微小上下文差异无法应用，按任务单明确设计用原生编辑工具精准落盘并在回执中如实说明。"
         )
+        inbox_py = str(Path(__file__).resolve().parent / "bridge_inbox.py")
         return (
             f"请立即按照 `gemini-bridge` Skill（v2.2 本机总线目录 `{bus_str}`）执行收件箱任务单 `{task_file}`（task_id=`{task_id}`）。\n"
             f"要求：\n"
             f"{exec_guidance}\n"
-            f"2. 修改重要已有文件前先调用 `py -3 \"C:\\Users\\alice\\.gemini\\bridge-tools\\bridge_inbox.py\" --bridge \"{bus_str}\" backup \"{task_id}\" --base \"<target_dir>\" ...`。\n"
+            f"2. 修改重要已有文件前先调用 `py -3 \"{inbox_py}\" --bridge \"{bus_str}\" backup \"{task_id}\" --base \"<target_dir>\" ...`。\n"
             f"3. 运行任务单规定的全部验收测试与语法检查，若测试报错先根据真实堆栈修完再复测，保留真实退出码与关键输出。\n"
             f"4. 完成后必须将精炼客观回执写入 `{receipt_path}`，包含：执行端（`{executor.upper()}`）、状态（`COMPLETED` / `PARTIAL` / `FAILED` / `BLOCKED`）、变更文件清单与增删行数、测试退出码与关键输出。\n"
             f"5. 若目标目录发生代码/文件改动，调用 `pack_context.py --bus \"{bus_str}\" --target \"<target_dir>\"` 刷新快照（不要加 `--auto-send`，守护进程会自动回传）。\n"
-            f"6. 归档任务单：`py -3 \"C:\\Users\\alice\\.gemini\\bridge-tools\\bridge_inbox.py\" --bridge \"{bus_str}\" archive \"{task_id}\"`。"
+            f"6. 归档任务单：`py -3 \"{inbox_py}\" --bridge \"{bus_str}\" archive \"{task_id}\"`。"
         )
 
     def build_executor_cmd(
@@ -1370,6 +1532,7 @@ class BridgeController:
         last_task_id: str = "",
         receipt_path: Path | None = None,
         force_new: bool = False,
+        caller_conv_id: str = "",
     ) -> str:
         """Create (or reuse) a dedicated Antigravity IDE worker window (W1 for a chain, or W2 relay when W1 nears context limit)."""
         norm_target = str(Path(target_dir).resolve()).lower() if target_dir and Path(target_dir).exists() else (target_dir or "").strip().replace("\\", "/").rstrip("/").lower()
@@ -1443,15 +1606,34 @@ class BridgeController:
             f"   - 若收到 `done` 或 `stopped`，简短总结最终结果结束即可。"
         )
 
+        configured_model = str(self.cfg.get("agy_ide_model") or self.cfg.get("agy_ui_model") or "auto").strip()
+        resolved_model, model_src = resolve_agy_ide_model(
+            configured_model,
+            caller_conv_id=caller_conv_id,
+            prefer_global_state=is_handoff,
+        )
         req_body: dict[str, Any] = {
             "title": title,
-            "model": self.cfg.get("agy_ide_model") or self.cfg.get("agy_ui_model") or "pro",
+            "model": resolved_model,
             "tags": tags,
             "prompt": [{"text": worker_prompt}],
         }
         if self.agy_project_id and self.agy_project_id != "outside-of-project":
             req_body["projectId"] = self.agy_project_id
-        created = self._agy_conv_api("CreateConversation", req_body, timeout=20)
+        try:
+            created = self._agy_conv_api("CreateConversation", req_body, timeout=20)
+        except Exception as exc:
+            if resolved_model != "pro" and model_src != "config":
+                self.log_event(
+                    "WARN",
+                    f"CreateConversation rejected auto-detected model {resolved_model!r} ({model_src}): {exc}; retrying with 'pro'",
+                )
+                req_body["model"] = "pro"
+                resolved_model = "pro"
+                model_src = "fallback_after_error"
+                created = self._agy_conv_api("CreateConversation", req_body, timeout=20)
+            else:
+                raise
         conv = created.get("conversation") or {}
         conv_id = str(conv.get("id") or "")
         if not conv_id:
@@ -1464,7 +1646,10 @@ class BridgeController:
             self.state["ide_est_tokens"] = 0
             self._save_state()
         kind_tag = f"relay #{handoff_seq}" if is_handoff else "dedicated worker"
-        self.log_event("INFO", f"Spawned IDE {kind_tag} conversation {conv_id[:8]} (proj={proj_label}, reason={reason})")
+        self.log_event(
+            "INFO",
+            f"Spawned IDE {kind_tag} conversation {conv_id[:8]} (proj={proj_label}, model={resolved_model}[{model_src}], reason={reason})",
+        )
         return conv_id
 
     def _spawn_ide_handoff_conversation(
@@ -1474,6 +1659,7 @@ class BridgeController:
         receipt_path: Path,
         completion_seq: int,
         reason: str,
+        prev_conv_id: str = "",
     ) -> str:
         return self.launch_ide_worker_window(
             target_dir=target_dir,
@@ -1482,6 +1668,7 @@ class BridgeController:
             is_handoff=True,
             last_task_id=last_task_id,
             receipt_path=receipt_path,
+            caller_conv_id=prev_conv_id,
         )
 
     def claim_ide_task(self, task_id: str, conversation_id: str = "") -> dict[str, Any]:
@@ -1632,6 +1819,7 @@ class BridgeController:
                     receipt_path=receipt_path,
                     completion_seq=comp_seq,
                     reason=", ".join(rollover_reasons),
+                    prev_conv_id=cid,
                 )
             except Exception as exc:
                 handoff_error = str(exc)
@@ -2169,13 +2357,14 @@ class BridgeController:
 def make_handler(ctrl: BridgeController):
     class BridgeHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 15.0
 
         def log_message(self, fmt: str, *args: Any) -> None:
             pass
 
         def _origin_allowed(self) -> str:
             origin = self.headers.get("Origin", "")
-            if origin.startswith(("chrome-extension://", "extension://", "http://127.0.0.1", "http://localhost")):
+            if origin.startswith(("chrome-extension://", "extension://", "moz-extension://", "http://127.0.0.1", "http://localhost")):
                 return origin
             return ""
 
@@ -2185,6 +2374,7 @@ def make_handler(ctrl: BridgeController):
             allowed = self._origin_allowed()
             if allowed:
                 self.send_header("Access-Control-Allow-Origin", allowed)
+                self.send_header("Access-Control-Allow-Private-Network", "true")
                 self.send_header("Vary", "Origin")
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
@@ -2192,7 +2382,10 @@ def make_handler(ctrl: BridgeController):
             if self.close_connection:
                 self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                self.close_connection = True
 
         def _check_auth(self) -> bool:
             token = self.headers.get("X-Bridge-Token", "")
@@ -2218,14 +2411,16 @@ def make_handler(ctrl: BridgeController):
                 self.send_header("Access-Control-Allow-Origin", allowed)
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Bridge-Token")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
                 self.send_header("Access-Control-Max-Age", "600")
+                self.send_header("Vary", "Origin")
             self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_GET(self) -> None:
             path = urlparse(self.path).path
             if path == "/api/ping":
-                self._send_json(HTTPStatus.OK, {"ok": True, "service": "gemini-bridge-v2"})
+                self._send_json(HTTPStatus.OK, {"ok": True, "service": "gemini-bridge-v2", "pid": os.getpid()})
                 return
             if not self._check_auth():
                 return
@@ -2313,7 +2508,7 @@ def make_handler(ctrl: BridgeController):
                                 ctrl.inbox_wake.set()
                             ctrl.log_event("INFO", f"Switched AGY dispatch mode -> {mode.upper()}")
                     if "agy_ide_model" in data or "agy_ui_model" in data:
-                        ctrl.cfg["agy_ide_model"] = str(data.get("agy_ide_model") or data.get("agy_ui_model") or "pro").strip() or "pro"
+                        ctrl.cfg["agy_ide_model"] = str(data.get("agy_ide_model") or data.get("agy_ui_model") or "auto").strip() or "auto"
                         changed = True
                     if changed:
                         save_config(ctrl.cfg, ctrl.bus_dir)
@@ -2326,6 +2521,7 @@ def make_handler(ctrl: BridgeController):
                         completion_seq=int(data.get("completion_seq") if data.get("completion_seq") is not None else ctrl.state.get("completion_seq", 0)),
                         reason=str(data.get("reason") or "dedicated_worker"),
                         is_handoff=False,
+                        caller_conv_id=str(data.get("caller_conversation_id") or "").strip(),
                     )
                     self._send_json(HTTPStatus.OK, {"ok": True, "conversation_id": cid})
                 except Exception as exc:
@@ -2406,11 +2602,24 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=0, help="Override listen port (default 18765)")
     args = parser.parse_args()
 
+    _configure_headless_stdio(args.bus / "logs")
     ctrl = BridgeController(args.bus)
     host = args.host or ctrl.cfg.get("host", "127.0.0.1")
     port = args.port or int(ctrl.cfg.get("port", 18765))
 
-    server = BridgeHTTPServer((host, port), make_handler(ctrl))
+    try:
+        server = BridgeHTTPServer((host, port), make_handler(ctrl))
+    except OSError as exc:
+        existing = _probe_existing_bridge_ping(host, port)
+        if existing:
+            print(
+                f"[INFO] Gemini Bridge v2 daemon already running on http://{host}:{port} "
+                f"(pid={existing.get('pid', '?')}); skipping duplicate start.",
+                flush=True,
+            )
+            return 0
+        print(f"[ERROR] Failed to bind http://{host}:{port}: {exc}", file=sys.stderr, flush=True)
+        return 1
     pid_file = ctrl.bus_dir / "daemon.pid"
     my_pid = str(os.getpid())
     atomic_write_text(pid_file, my_pid, encoding="utf-8")

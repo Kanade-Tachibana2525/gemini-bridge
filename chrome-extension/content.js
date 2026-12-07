@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const BRIDGE_VER = '2.2.15';
+  const BRIDGE_VER = '2.2.18';
   if (typeof window.__GEMINI_BRIDGE_V2_CLEANUP__ === 'function') {
     try {
       window.__GEMINI_BRIDGE_V2_CLEANUP__();
@@ -218,6 +218,10 @@
     const secondary = Array.from(document.querySelectorAll('message-content'));
     if (secondary.length > 0) return secondary;
     return Array.from(document.querySelectorAll('[data-message-author-role="model"]'));
+  }
+
+  function getUserQueryCount() {
+    return document.querySelectorAll('user-query, [data-message-author-role="user"]').length;
   }
 
   function nodeToMarkdown(node) {
@@ -639,18 +643,10 @@
       };
     }
 
-    // Wait for upload progress spinners to finish
-    const maxWait = 25000;
-    const started = Date.now();
-    await sleep(600);
-    while (Date.now() - started < maxWait) {
-      const uploading = document.querySelector(
-        'uploader-file-preview mat-progress-spinner, .file-upload-progress, [aria-label*="Uploading"], [aria-label*="上传中"]'
-      );
-      if (!uploading) break;
-      await sleep(350);
-    }
-    await sleep(400);
+    // Wait for upload progress spinners to finish (pierces Shadow DOM & outside-input-area trays)
+    await sleep(700);
+    await waitForAttachmentUploadsSettled(30000);
+    await sleep(500);
   }
 
   async function setPromptText(editor, prompt) {
@@ -705,93 +701,211 @@
     await sleep(350);
   }
 
-  async function waitForAttachmentUploadsSettled(maxWaitMs = 15000) {
+  async function waitForAttachmentUploadsSettled(maxWaitMs = 30000) {
     const start = Date.now();
+    const spinnerSelector = [
+      'mat-progress-spinner',
+      'mat-spinner',
+      'mat-progress-bar',
+      '[role="progressbar"]',
+      '.mdc-circular-progress',
+      '.upload-progress',
+      '.file-upload-progress',
+      '.uploading',
+      '[aria-busy="true"]',
+      '[aria-label*="Uploading" i]',
+      '[aria-label*="上传中"]',
+      'uploader-file-preview .loading',
+    ].join(', ');
     while (Date.now() - start < maxWaitMs) {
-      const inputArea = document.querySelector('input-area-v2, .input-area-container, form') || document.body;
-      const spinners = inputArea.querySelectorAll(
-        'mat-progress-spinner, mat-progress-bar, [role="progressbar"], .upload-progress, .uploading, [aria-label*="Uploading" i], [aria-label*="上传中"]'
-      );
+      const spinners = queryNonHistoryDeep(spinnerSelector, document);
       let activeSpinner = false;
       for (const sp of spinners) {
-        if (sp && sp.offsetParent !== null) {
+        if (isVisibleEl(sp)) {
           activeSpinner = true;
           break;
         }
       }
       if (!activeSpinner) return;
-      await sleep(350);
+      await sleep(400);
     }
   }
 
-  async function clickSend(editor, prevRespCount = 0) {
-    await waitForAttachmentUploadsSettled(15000);
-    let lastDiag = '';
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      const curEd = findEditor() || editor;
-      if (attempt > 0) {
-        await waitForAttachmentUploadsSettled(6000);
+  function dispatchRealisticClick(el) {
+    if (!el || !el.isConnected) return;
+    const rect = el.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const common = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      clientX: cx,
+      clientY: cy,
+      button: 0,
+      buttons: 1,
+    };
+    try {
+      el.focus({ preventScroll: true });
+    } catch {}
+    for (const evType of ['pointerover', 'pointerenter', 'mouseover', 'pointerdown', 'mousedown']) {
+      try {
+        el.dispatchEvent(new PointerEvent(evType, { ...common, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+      } catch {
         try {
-          if (curEd && curEd.isConnected) {
-            curEd.focus();
-            // Nudge Quill/Angular dirty state by inserting & removing a trailing space if button was still disabled
-            const sel = window.getSelection();
-            const r = document.createRange();
-            r.selectNodeContents(curEd);
-            r.collapse(false);
-            sel.removeAllRanges();
-            sel.addRange(r);
-            document.execCommand('insertText', false, ' ');
-            document.execCommand('delete', false, null);
-            curEd.dispatchEvent(new Event('input', { bubbles: true }));
-          }
+          el.dispatchEvent(new MouseEvent(evType, common));
         } catch {}
       }
-      const start = Date.now();
-      let clicked = false;
-      let btnSeen = null;
-      while (Date.now() - start < 10000) {
-        const btn = findSendButton(curEd);
-        btnSeen = btn;
-        if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
-          if (attempt >= 2) {
-            btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
-            btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true }));
-          }
-          btn.click();
-          clicked = true;
-          break;
-        }
-        await sleep(250);
+    }
+    for (const evType of ['pointerup', 'mouseup']) {
+      try {
+        el.dispatchEvent(new PointerEvent(evType, { ...common, buttons: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+      } catch {
+        try {
+          el.dispatchEvent(new MouseEvent(evType, { ...common, buttons: 0 }));
+        } catch {}
       }
-      if ((!clicked || attempt >= 2) && curEd && curEd.isConnected) {
-        curEd.focus();
-        for (const evtType of ['keydown', 'keypress', 'keyup']) {
-          curEd.dispatchEvent(
-            new KeyboardEvent(evtType, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true })
-          );
-        }
-      }
-      await sleep(1400);
+    }
+    el.click();
+  }
+
+  async function clickSend(editor, prevRespCount = 0, prevUserCount = 0, hasAttachments = false) {
+    await waitForAttachmentUploadsSettled(30000);
+    if (prevRespCount === 0 && hasAttachments) {
+      // Brand-new /app session with attachments needs extra hydration/upload settle time
+      await sleep(1200);
+    }
+    const maxAttempts = hasAttachments ? 12 : 8;
+    const prevPath = window.location.pathname;
+    let lastDiag = '';
+    let wokenPrevTabId = null;
+
+    const isBtnDisabled = (b) =>
+      !b ||
+      Boolean(b.disabled) ||
+      b.getAttribute('aria-disabled') === 'true' ||
+      b.classList.contains('mat-mdc-button-disabled');
+
+    const didSendSucceed = () => {
       const afterEd = findEditor();
       const textLen = afterEd && afterEd.isConnected ? (afterEd.innerText || afterEd.value || '').trim().length : 0;
       const respCount = getResponseContainers().length;
-      const btnInfo = btnSeen ? `${btnSeen.getAttribute('aria-label') || ''}|${(btnSeen.className || '').toString().slice(0, 32)}` : 'none';
-      lastDiag = `clicked=${clicked}, btn=${btnInfo}, disabled=${btnSeen ? Boolean(btnSeen.disabled || btnSeen.getAttribute('aria-disabled') === 'true') : 'none'}, textLen=${textLen}`;
-      if (textLen === 0 || isGenerating() || respCount > prevRespCount) {
-        return true;
+      const userCount = getUserQueryCount();
+      const navigatedToChat = prevPath === '/app' && window.location.pathname.startsWith('/app/');
+      return {
+        ok: textLen === 0 || isGenerating() || respCount > prevRespCount || userCount > prevUserCount || navigatedToChat,
+        textLen,
+        respCount,
+        userCount,
+      };
+    };
+
+    try {
+      let prevBtnDisabled = false;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const pre = didSendSucceed();
+        if (pre.ok) return true;
+
+        // If tab is hidden/throttled in background and first attempt didn't trigger send, wake tab inside Edge without stealing OS window focus
+        if (attempt === 1 && document.hidden && wokenPrevTabId === null) {
+          try {
+            const w = await chrome.runtime.sendMessage({ type: 'WAKE_TAB' });
+            if (w && w.ok && typeof w.prevActiveTabId === 'number') {
+              wokenPrevTabId = w.prevActiveTabId;
+            }
+            await sleep(800);
+          } catch {}
+        }
+
+        const curEd = findEditor() || editor;
+        if (attempt > 0) {
+          await waitForAttachmentUploadsSettled(8000);
+          if (prevBtnDisabled || attempt >= 3) {
+            try {
+              if (curEd && curEd.isConnected) {
+                curEd.focus();
+                // Nudge Quill/Angular dirty state by inserting & removing a trailing space + firing InputEvent
+                const sel = window.getSelection();
+                const r = document.createRange();
+                r.selectNodeContents(curEd);
+                r.collapse(false);
+                sel.removeAllRanges();
+                sel.addRange(r);
+                document.execCommand('insertText', false, ' ');
+                document.execCommand('delete', false, null);
+                curEd.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: '' }));
+                curEd.dispatchEvent(new Event('change', { bubbles: true }));
+              }
+            } catch {}
+          }
+        }
+        const start = Date.now();
+        let clicked = false;
+        let btnSeen = null;
+        while (Date.now() - start < 10000) {
+          const btn = findSendButton(curEd);
+          btnSeen = btn;
+          if (btn && !isBtnDisabled(btn)) {
+            dispatchRealisticClick(btn);
+            if (attempt >= 2) {
+              const inner = btn.querySelector('.mat-mdc-button-touch-target, mat-icon, span.google-symbols');
+              if (inner && inner !== btn) {
+                dispatchRealisticClick(inner);
+              }
+            }
+            clicked = true;
+            break;
+          }
+          await sleep(250);
+        }
+        prevBtnDisabled = isBtnDisabled(btnSeen);
+        if (attempt >= 2) {
+          // Fallback: execute send directly in page MAIN world (inside Angular/Quill JS realm)
+          try {
+            await chrome.runtime.sendMessage({ type: 'MAIN_WORLD_SEND' });
+          } catch {}
+        }
+        if ((!clicked || attempt >= 2) && curEd && curEd.isConnected) {
+          curEd.focus();
+          const useCtrl = attempt % 2 === 1;
+          for (const evtType of ['keydown', 'keypress', 'keyup']) {
+            curEd.dispatchEvent(
+              new KeyboardEvent(evtType, {
+                key: 'Enter',
+                code: 'Enter',
+                keyCode: 13,
+                which: 13,
+                ctrlKey: useCtrl,
+                bubbles: true,
+                cancelable: true,
+              })
+            );
+          }
+        }
+        await sleep(attempt >= 3 ? 2000 : 1400);
+        const post = didSendSucceed();
+        const btnInfo = btnSeen ? `${btnSeen.getAttribute('aria-label') || ''}|${(btnSeen.className || '').toString().slice(0, 32)}` : 'none';
+        lastDiag = `attempt=${attempt + 1}/${maxAttempts}, hidden=${document.hidden}, clicked=${clicked}, btn=${btnInfo}, disabled=${btnSeen ? isBtnDisabled(btnSeen) : 'none'}, textLen=${post.textLen}, users=${post.userCount}/${prevUserCount}`;
+        if (post.ok) {
+          return true;
+        }
+        // Attachments may still be finalizing on a brand-new chat; retry send after settle
+        await sleep(hasAttachments ? 2000 : 1400);
       }
-      // Attachments may still be finalizing on a brand-new chat; retry send after short settle
-      await sleep(1500);
+    } finally {
+      if (wokenPrevTabId !== null) {
+        chrome.runtime.sendMessage({ type: 'RESTORE_TAB', tabId: wokenPrevTabId }).catch(() => {});
+      }
     }
-    const finalEd = findEditor();
-    const finalLen = finalEd && finalEd.isConnected ? (finalEd.innerText || finalEd.value || '').trim().length : 0;
-    if (finalLen > 0 && !isGenerating() && getResponseContainers().length <= prevRespCount) {
+    const finalCheck = didSendSucceed();
+    if (!finalCheck.ok) {
       let scopeBtns = '';
       try {
+        const finalEd = findEditor();
         const sc = (finalEd && finalEd.closest('input-area-v2, .input-area-container, form')) || document;
         scopeBtns = Array.from(sc.querySelectorAll('button'))
-          .filter((b) => b.offsetParent !== null)
+          .filter((b) => isVisibleEl(b))
           .slice(0, 8)
           .map((b) => `${b.getAttribute('aria-label') || b.innerText.trim().slice(0, 12)}[${b.disabled || b.getAttribute('aria-disabled') === 'true' ? 'dis' : 'ok'}]`)
           .join(';');
@@ -878,10 +992,12 @@
     const existing = getResponseContainers();
     const prevCount = existing.length;
     const prevLastEl = existing[existing.length - 1] || null;
+    const prevUserCount = getUserQueryCount();
+    const hasAtts = Array.isArray(attachments) && attachments.length > 0;
     await attachFiles(attachments, editor);
     const liveEditor = (await waitForEditor(8000)) || editor;
     await setPromptText(liveEditor, prompt);
-    await clickSend(liveEditor, prevCount);
+    await clickSend(liveEditor, prevCount, prevUserCount, hasAtts);
     return waitForResponseComplete(prevCount, prevLastEl);
   }
 
@@ -1213,7 +1329,37 @@
               if (!resp.enabled) {
                 renderPill('PAUSED', '已关闭自动中继');
               } else if (st === 'PAUSED_HUMAN' || st === 'STOPPED') {
-                renderPill('PAUSED', (resp.daemonStatus && resp.daemonStatus.pause_reason) || st);
+                const pr = (resp.daemonStatus && resp.daemonStatus.pause_reason) || st;
+                renderPill('PAUSED', pr);
+                // Auto-collect if user manually clicked Send after a send-click timeout and Gemini finished with BRIDGE_END
+                if (st === 'PAUSED_HUMAN' && String(pr).includes('多次点击发送失败')) {
+                  if (isGenerating()) {
+                    renderPill('RUNNING', '检测到人工已发送，生成完毕将自动采单...');
+                  } else {
+                    const grabbed = grabLatestReply();
+                    if (
+                      grabbed.ok &&
+                      (grabbed.replyMarkdown.includes('[[[BRIDGE_END]]]') || grabbed.replyMarkdown.includes('<!-- BRIDGE_END -->'))
+                    ) {
+                      const replySig = computeReplySig(grabbed.replyMarkdown);
+                      const prevSubmittedSig = lastSubmittedReplySig || loadLastSubmittedReplySig();
+                      if (replySig && replySig !== prevSubmittedSig && replySig !== lastAutoRecoveredSig) {
+                        lastAutoRecoveredSig = replySig;
+                        renderPill('SYNCING', '检测到人工补发完成，自动采单...');
+                        const recoverRes = await chrome.runtime.sendMessage({
+                          type: 'JOB_REPLY',
+                          jobId: `manual-recover-${Date.now()}`,
+                          replyMarkdown: grabbed.replyMarkdown,
+                          isContinuation: false,
+                          manualGrab: true,
+                        });
+                        if (recoverRes && recoverRes.ok) {
+                          rememberSubmittedReply(grabbed.replyMarkdown);
+                        }
+                      }
+                    }
+                  }
+                }
               } else if (st === 'EXECUTING') {
                 renderPill('RUNNING', '本地 AGY/DSH 执行中...');
               } else if (st === 'WAITING_WEB') {

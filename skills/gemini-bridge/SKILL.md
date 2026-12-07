@@ -14,7 +14,7 @@ description: 通用跨端自动桥梁 v2（Antigravity / DSH 双端通用）：�
 当用户直接输入 `/gemini-bridge`（可带参数）时，**立即按以下规则直接执行，不要反问废话**：
 
 1. **`/gemini-bridge`（无参数，或“启动”/“开启”）**
-   - 先执行 `py -3 "$HOME\.gemini\bridge-tools\bridge_ctl.py" status`；若守护进程离线，**在 AGY 中必须用 `run_command(..., IsDaemon=True)` 后台常驻启动** `py -3 "$HOME\.gemini\bridge-tools\bridge_daemon.py" --bus "D:\gemini-bridge-bus"`（不要用短命令子进程拉起，否则命令结束时 Windows Job Object 会顺手回收子进程），再查一次 `bridge_ctl.py status`。
+   - 先执行 `py -3 "$HOME\.gemini\bridge-tools\bridge_ctl.py" status`；若守护进程离线，优先执行 `py -3 "$HOME\.gemini\bridge-tools\bridge_ctl.py" up`（若已通过 `start_bridge.ps1 -InstallStartup` 注册 `GeminiBridgeDaemon` 计划任务，将由 Task Scheduler 持久拉起，退出对话/重启不掉线）；仅当仍未存活时在 AGY 中回退用 `run_command(..., IsDaemon=True)` 启动 `py -3 "$HOME\.gemini\bridge-tools\bridge_daemon.py" --bus "D:\gemini-bridge-bus"`，再查一次 `bridge_ctl.py status`。
    - 简短汇报：守护状态（已在线/刚启动）、`bound_tab` 是否已绑定 Edge/Chrome 的 Gemini 标签页（若为 `null` 提醒去 Edge 点扩展「绑定当前页」）、轮次与收件箱数。
 
 2. **`/gemini-bridge <任务需求>`（带需求描述，可夹带路径/数据文件）**
@@ -146,8 +146,8 @@ py -3 "$HOME\.gemini\bridge-tools\bridge_ctl.py" send `
 ## 动作三：启停与运维控制
 
 ```powershell
-# 后台启动守护进程并显示配对 Token
-powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.gemini\bridge-tools\start_bridge.ps1"
+# 后台启动守护进程并显示配对 Token（加 -InstallStartup 注册开机自启计划任务，防重启或关闭 IDE 后失联）
+powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.gemini\bridge-tools\start_bridge.ps1" -InstallStartup
 
 # 查看状态 / 放行高危单 / 驳回 / 暂停 / 恢复 / 急停 / 连通测试
 py -3 "$HOME\.gemini\bridge-tools\bridge_ctl.py" status

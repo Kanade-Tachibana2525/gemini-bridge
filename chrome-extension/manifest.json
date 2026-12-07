@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Gemini Bridge Relay (Edge/Chrome)",
-  "version": "2.2.15",
+  "version": "2.2.18",
   "description": "Local-first auto-relay bridge between AGY/DSH local daemon and a user-bound Gemini Web tab.",
   "icons": {
     "16": "icons/icon-16.png",
@@ -18,7 +18,7 @@
     }
   },
   "permissions": ["storage", "tabs", "alarms", "scripting", "notifications"],
-  "host_permissions": ["https://gemini.google.com/*", "http://127.0.0.1/*"],
+  "host_permissions": ["https://gemini.google.com/*", "http://127.0.0.1/*", "http://localhost/*"],
   "background": {
     "service_worker": "background.js"
   },

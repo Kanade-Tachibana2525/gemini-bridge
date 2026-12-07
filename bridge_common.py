@@ -94,7 +94,7 @@ def default_config(bus_dir: Path) -> dict[str, Any]:
         "token": secrets.token_hex(24),
         "default_executor": "agy",
         "agy_dispatch_mode": "cli",
-        "agy_ide_model": "pro",
+        "agy_ide_model": "auto",
         "ide_dedicated_window": True,
         "max_ide_window_turns": 6,
         "ide_max_context_tokens": 180000,
@@ -181,7 +181,7 @@ def load_config(bus_dir: Path | None = None) -> dict[str, Any]:
     if str(merged.get("agy_dispatch_mode") or "").strip().lower() == "ui":
         merged["agy_dispatch_mode"] = "ide"
     if "agy_ui_model" in loaded and "agy_ide_model" not in loaded:
-        merged["agy_ide_model"] = loaded["agy_ui_model"] or "pro"
+        merged["agy_ide_model"] = loaded["agy_ui_model"] or "auto"
     if not merged.get("token"):
         merged["token"] = secrets.token_hex(24)
     if loaded != merged:

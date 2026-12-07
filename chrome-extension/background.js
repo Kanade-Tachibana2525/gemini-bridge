@@ -11,9 +11,30 @@ const DEFAULT_SETTINGS = {
 };
 
 const POLL_ALARM = 'gemini-bridge-poll';
+const FETCH_TIMEOUT_MS = 8000;
 let pollingInProgress = false;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function normalizeEndpoint(raw) {
+  let val = String(raw || DEFAULT_SETTINGS.endpoint).trim().replace(/\/+$/, '');
+  if (!val) return DEFAULT_SETTINGS.endpoint;
+  if (!/^https?:\/\//i.test(val)) {
+    val = `http://${val}`;
+  }
+  return val;
+}
+
+async function ensurePollAlarm() {
+  try {
+    const existing = await chrome.alarms.get(POLL_ALARM);
+    if (!existing) {
+      await chrome.alarms.create(POLL_ALARM, { periodInMinutes: 0.5 });
+    }
+  } catch (err) {
+    console.warn('[Bridge] Alarm check failed:', err);
+  }
+}
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
@@ -49,7 +70,7 @@ async function updateBadge(text, color) {
 }
 
 async function daemonFetch(settings, path, options = {}) {
-  const base = (settings.endpoint || DEFAULT_SETTINGS.endpoint).replace(/\/+$/, '');
+  const base = normalizeEndpoint(settings.endpoint);
   const headers = {
     'X-Bridge-Token': settings.token || '',
     ...(options.headers || {}),
@@ -57,11 +78,29 @@ async function daemonFetch(settings, path, options = {}) {
   if (options.body && !headers['Content-Type']) {
     headers['Content-Type'] = 'application/json';
   }
-  const resp = await fetch(`${base}${path}`, {
-    method: options.method || 'GET',
-    headers,
-    body: options.body ? JSON.stringify(options.body) : undefined,
-  });
+  const timeoutMs = Number(options.timeoutMs || FETCH_TIMEOUT_MS);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let resp;
+  try {
+    resp = await fetch(`${base}${path}`, {
+      method: options.method || 'GET',
+      headers,
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error(`连接本地守护进程超时 (${base})，请检查守护进程状态`);
+    }
+    const rawMsg = String((err && err.message) || err || '');
+    if (/failed to fetch|networkerror|load failed/i.test(rawMsg)) {
+      throw new Error(`无法连接本地守护进程 (${base})，请运行 start_bridge.ps1 或 /gemini-bridge`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
   const text = await resp.text();
   let json;
   try {
@@ -70,6 +109,9 @@ async function daemonFetch(settings, path, options = {}) {
     json = { ok: false, raw: text };
   }
   if (!resp.ok) {
+    if (resp.status === 401) {
+      throw new Error('Token 校验失败 (HTTP 401)，请重新粘贴 PAIR_TOKEN 并保存');
+    }
     throw new Error(json.error || `HTTP ${resp.status}`);
   }
   return json;
@@ -129,7 +171,7 @@ async function navigateTabAndWait(tabId, targetUrl) {
     if (onUpdatedRef) chrome.tabs.onUpdated.removeListener(onUpdatedRef);
     throw err;
   }
-  await sleep(2200);
+  await sleep(3000);
   await ensureContentScript(tabId);
 }
 
@@ -252,6 +294,7 @@ async function pollOnce() {
   if (pollingInProgress) return;
   pollingInProgress = true;
   try {
+    await ensurePollAlarm();
     const settings = await getSettings();
     if (!settings.enabled || !settings.token) {
       await refreshBadgeFromStatus(settings, null);
@@ -441,6 +484,90 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
       }
 
+      if (type === 'WAKE_TAB') {
+        const senderTab = sender.tab;
+        if (senderTab && typeof senderTab.id === 'number') {
+          try {
+            let prevActiveTabId = null;
+            if (typeof senderTab.windowId === 'number') {
+              const [cur] = await chrome.tabs.query({ active: true, windowId: senderTab.windowId });
+              if (cur && cur.id !== senderTab.id) {
+                prevActiveTabId = cur.id;
+              }
+            }
+            // Activate tab inside its Edge/Chrome window WITHOUT calling chrome.windows.update (never steals OS focus from IDE)
+            await chrome.tabs.update(senderTab.id, { active: true });
+            sendResponse({ ok: true, prevActiveTabId });
+          } catch (err) {
+            sendResponse({ ok: false, error: String(err.message || err) });
+          }
+          return;
+        }
+        sendResponse({ ok: false, error: 'no_sender_tab' });
+        return;
+      }
+
+      if (type === 'RESTORE_TAB') {
+        const targetId = message && message.tabId;
+        if (typeof targetId === 'number') {
+          try {
+            await chrome.tabs.update(targetId, { active: true });
+          } catch {
+            // Ignore if tab closed
+          }
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (type === 'MAIN_WORLD_SEND') {
+        const senderTab = sender.tab;
+        if (senderTab && typeof senderTab.id === 'number') {
+          try {
+            const results = await chrome.scripting.executeScript({
+              target: { tabId: senderTab.id },
+              world: 'MAIN',
+              func: () => {
+                const ed =
+                  document.querySelector('rich-textarea .ql-editor[contenteditable="true"]') ||
+                  document.querySelector('div.ql-editor[contenteditable="true"]') ||
+                  document.querySelector('[contenteditable="true"][role="textbox"]');
+                if (ed) {
+                  try {
+                    const quillRoot = ed.closest('.ql-container') || ed.parentElement;
+                    const q = (quillRoot && quillRoot.__quill) || ed.__quill;
+                    if (q && typeof q.update === 'function') q.update('user');
+                  } catch {}
+                  try {
+                    ed.focus();
+                  } catch {}
+                }
+                const scope = (ed && ed.closest('input-area-v2, .input-area-container, form')) || document;
+                const btns = Array.from(scope.querySelectorAll('button')).filter((b) => {
+                  const r = b.getBoundingClientRect();
+                  return r.width > 0 && r.height > 0 && !b.disabled && b.getAttribute('aria-disabled') !== 'true' && !b.classList.contains('mat-mdc-button-disabled');
+                });
+                const sendBtn = btns.find((b) => {
+                  const lbl = (b.getAttribute('aria-label') || b.innerText || '').toLowerCase();
+                  return (lbl.includes('发送') || lbl.includes('send') || lbl.includes('submit')) && !lbl.includes('stop') && !lbl.includes('停止');
+                });
+                if (sendBtn) {
+                  sendBtn.click();
+                  return { ok: true, clicked: true };
+                }
+                return { ok: false, clicked: false };
+              },
+            });
+            sendResponse({ ok: true, result: results && results[0] && results[0].result });
+          } catch (err) {
+            sendResponse({ ok: false, error: String(err.message || err) });
+          }
+          return;
+        }
+        sendResponse({ ok: false, error: 'no_sender_tab' });
+        return;
+      }
+
       if (type === 'JOB_REPLY') {
         const result = await handleJobReplyFromTab(message, sender.tab || null);
         sendResponse(result);
@@ -458,6 +585,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       if (type === 'POPUP_GET_STATE') {
+        await ensurePollAlarm();
         const tab = await isBoundTabAlive(settings.boundTabId);
         let daemonStatus = null;
         let error = '';
@@ -485,7 +613,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (type === 'POPUP_SAVE_SETTINGS') {
         const gemUrl = (message.gemUrl || '').trim();
         const updated = await saveSettings({
-          endpoint: (message.endpoint || DEFAULT_SETTINGS.endpoint).trim(),
+          endpoint: normalizeEndpoint(message.endpoint),
           token: (message.token || '').trim(),
           gemUrl,
           enabled: typeof message.enabled === 'boolean' ? message.enabled : settings.enabled,

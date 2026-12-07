@@ -38,7 +38,8 @@ flowchart LR
 - **0 Token 按需反查（`BRIDGE_FETCH`）**：网页端发现缺少上下文时可按需申请读取本机文件，严格受 `fetch_allowed_roots` 白名单保护，自动脱敏密钥并隔离同名跨目录文件。
 - **上下文自动换窗接力**：实时追踪网页端轮次与估算 Token 水位；逼近上限时通过 `[[[BRIDGE_HANDOFF]]]` 主动压缩交接，遇到网页端上下文溢出提示时自动应急打包并新开会话无缝续跑。
 - **静态安全审计门禁**：常规改代码、跑测试、构建全自动闭环；命中删除（`rm -rf`/`Remove-Item -Recurse`）、`git push` / `git reset --hard`、`.env`/凭据修改、系统目录操作、远程管道执行、`requires_human: true` 或轮次上限时强制暂停，等待用户 `approve` / `reject` 拍板。
-- **Edge / Chrome MV3 扩展（`v2.2.13`）**：支持多策略文件上传与防重传校验、生成结束后非侵入式代码块折叠、`WAITING_WEB` 断联自愈采单看门狗、浏览器原生通知（`chrome.notifications`）、状态徽标（含 `IDE` 待领单提示）与一键启停/审批/重置轮次/新本地会话按钮。
+- **Edge / Chrome MV3 扩展（`v2.2.18`）**：支持多策略文件上传与 Shadow DOM 上传进度检测、`MAIN` 世界发送回退、生成结束后非侵入式代码块折叠、`WAITING_WEB` / 人工补发断联自愈采单看门狗、浏览器原生通知（`chrome.notifications`）、`localhost`/`127.0.0.1` 双端点与超时诊断、状态徽标（含 `IDE` 待领单提示）与一键启停/审批/重置轮次/新本地会话按钮。
+- **Windows 持久托管与断联加固**：支持 `start_bridge.ps1 -InstallStartup` / `bridge_ctl.py autostart install` 注册用户级登录自启计划任务（`GeminiBridgeDaemon`，由 Task Scheduler 独立托管，彻底避免重启、终端关闭或 IDE Job Object 回收导致失联）；服务端强制 Windows 独占端口绑定（`SO_EXCLUSIVEADDRUSE` 防双实例静默抢端口）、完整 Private Network Access (`Access-Control-Allow-Private-Network: true`) 响应头、客户端回环代理直连（防 Clash/v2rayN 劫持 `127.0.0.1`）与 `pythonw.exe` 无窗日志重定向。
 - **原地刷新 TUI 进度仪表盘（`watch_bridge.ps1`）**：零闪烁 ANSI 仪表盘，实时展示 6 步流水线状态、动态耗时、Worker 进程 CPU/内存活性、轮次与上下文水位条、实时改动文件雷达以及增量事件日志流。
 
 ### 运行环境
@@ -52,7 +53,8 @@ flowchart LR
 #### 1. 克隆并启动本地守护进程
 ```powershell
 git clone https://github.com/Kanade-Tachibana2525/gemini-bridge.git "$HOME\.gemini\bridge-tools"
-pwsh -NoProfile -ExecutionPolicy Bypass -File "$HOME\.gemini\bridge-tools\start_bridge.ps1"
+# 推荐：注册 Windows 登录自启计划任务并立即持久启动（重启或关闭终端/IDE 后仍在线）
+pwsh -NoProfile -ExecutionPolicy Bypass -File "$HOME\.gemini\bridge-tools\start_bridge.ps1" -InstallStartup
 ```
 首次运行会自动初始化总线目录 `D:\gemini-bridge-bus`（可通过 `-BusDir` / `--bus` 自定义），生成 `bridge_config.json` 并输出配对 `PAIR_TOKEN`。
 
@@ -78,8 +80,11 @@ py -3 bridge_ctl.py send --target "D:\path\to\project" --attach "data.csv" -m "�
 # 等待任务链事件（退出码 10 = IDE 待领单，0 = DONE，2 = PAUSED_HUMAN）
 py -3 bridge_ctl.py wait-event --timeout 1800
 
-# 查看守护进程与扩展实时状态
+# 查看守护进程与扩展实时状态 / 管理 Windows 开机自启托管
 py -3 bridge_ctl.py status
+py -3 bridge_ctl.py autostart install    # 注册登录自启计划任务
+py -3 bridge_ctl.py autostart status     # 检查自启任务与存活状态
+py -3 bridge_ctl.py autostart uninstall  # 移除自启任务
 
 # 打开实时 ANSI TUI 进度仪表盘
 py -3 bridge_ctl.py watch
@@ -133,7 +138,8 @@ flowchart LR
 - **0-Token On-Demand `BRIDGE_FETCH`**: Web Gemini can request additional local files on demand, strictly restricted to `fetch_allowed_roots` with automatic secret redaction and collision isolation.
 - **Automatic Context Rollover**: Monitors web session turns & estimated token budget; proactively compresses state via `[[[BRIDGE_HANDOFF]]]` or reactively recovers from web context-overflow prompts into a fresh chat automatically.
 - **Static Security Gate**: Auto-runs routine edits, builds, and tests; intercepts destructive commands (`git push`, `git reset --hard`, recursive delete, `.env`/secret edits, system paths, remote pipe execution, `requires_human: true`, or round limits) and pauses for explicit human approval (`approve` / `reject`).
-- **Edge/Chrome MV3 Extension (`v2.2.13`)**: Supports multi-strategy file upload with duplicate-upload guard, post-generation non-invasive code-block folding, `WAITING_WEB` self-healing auto-collect watchdog, native browser notifications (`chrome.notifications`), status badges (`IDE` / `RUN` / `OK` / `!`), and one-click controls.
+- **Edge/Chrome MV3 Extension (`v2.2.18`)**: Supports multi-strategy file upload with Shadow DOM spinner detection, `MAIN`-world send fallback, post-generation non-invasive code-block folding, `WAITING_WEB` & manual-send self-healing auto-collect watchdog, native browser notifications (`chrome.notifications`), `localhost` + `127.0.0.1` support with `AbortController` timeouts & actionable diagnostics, status badges (`IDE` / `RUN` / `OK` / `!`), and one-click controls.
+- **Windows Persistence & Connection Hardening**: `start_bridge.ps1 -InstallStartup` / `bridge_ctl.py autostart install` registers a user-level Windows Scheduled Task (`GeminiBridgeDaemon`) decoupled from caller Job Objects and surviving reboots/IDE restarts; daemon enforces Windows exclusive socket binding (`SO_EXCLUSIVEADDRUSE`), Chromium Private Network Access (`Access-Control-Allow-Private-Network: true`) headers, loopback proxy bypass for CLI requests, and headless `pythonw.exe` log redirection.
 - **In-Place TUI Dashboard (`watch_bridge.ps1`)**: Flicker-free ANSI dashboard showing the 6-stage pipeline, live elapsed timer, worker CPU/RAM activity, context budget bars, real-time modified-file radar, and incremental daemon event stream.
 
 ### Requirements
@@ -147,7 +153,8 @@ flowchart LR
 #### 1. Clone & Start the Local Daemon
 ```powershell
 git clone https://github.com/Kanade-Tachibana2525/gemini-bridge.git "$HOME\.gemini\bridge-tools"
-pwsh -NoProfile -ExecutionPolicy Bypass -File "$HOME\.gemini\bridge-tools\start_bridge.ps1"
+# Recommended: install Windows logon Scheduled Task & start persistently
+pwsh -NoProfile -ExecutionPolicy Bypass -File "$HOME\.gemini\bridge-tools\start_bridge.ps1" -InstallStartup
 ```
 On first run, the daemon initializes `D:\gemini-bridge-bus` (override via `-BusDir` / `--bus`), creates `bridge_config.json`, and prints your pairing `PAIR_TOKEN`.
 
@@ -176,10 +183,10 @@ Copy [skills/gemini-bridge/SKILL.md](skills/gemini-bridge/SKILL.md) into your ag
 | `pack_context.py` | Zero-token desensitized context packer with symlink guard & semantic SHA-256 dedupe / 脱敏上下文打包与语义去重 |
 | `watch_bridge.ps1` | In-place ANSI TUI live progress dashboard / 原地刷新实时进度仪表盘 |
 | `start_bridge.ps1` / `stop_bridge.ps1` | Daemon startup & graceful shutdown scripts / 守护进程优雅启停脚本 |
-| `chrome-extension/` | Edge/Chrome MV3 relay extension (`v2.2.13`) / 浏览器中继扩展 |
+| `chrome-extension/` | Edge/Chrome MV3 relay extension (`v2.2.18`) / 浏览器中继扩展 |
 | `docs/CLOUD_GEM_PROMPT.md` | Cloud-side v2.2 Plan-Only protocol prompt / 云端协议提示词 |
 | `skills/gemini-bridge/SKILL.md` | Slash-command skill definition for AGY / DSH / 双端 Skill 定义 |
-| `test_bridge_v2.py` | 20 automated unit & integration tests (25 scenarios, JS syntax, Python compile, PowerShell AST) / 全量回归测试套件 |
+| `test_bridge_v2.py` | Automated unit & integration test suite (23 tests / 27 scenarios, JS syntax, Python compile, PowerShell AST) / 全量回归测试套件 |
 
 ### Running Tests
 ```powershell

@@ -12,6 +12,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -27,43 +28,238 @@ from bridge_common import (
 import pack_context
 
 
+WINDOWS_TASK_NAME = "GeminiBridgeDaemon"
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _urlopen_daemon(cfg: dict[str, Any], req_or_url: str | urllib.request.Request, timeout: float):
+    """Bypass HTTP_PROXY/system proxy for loopback daemon connections (prevents Clash/v2rayN interception)."""
+    host = str(cfg.get("host") or "127.0.0.1").strip().lower()
+    if host in {"127.0.0.1", "localhost", "::1", "[::1]"}:
+        return _DIRECT_OPENER.open(req_or_url, timeout=timeout)
+    return urllib.request.urlopen(req_or_url, timeout=timeout)
+
+
 def _daemon_alive(cfg: dict[str, Any]) -> bool:
     url = f"http://{cfg['host']}:{cfg['port']}/api/ping"
     try:
-        with urllib.request.urlopen(url, timeout=1.5) as resp:
+        with _urlopen_daemon(cfg, url, timeout=1.5) as resp:
             return resp.status == 200
     except Exception:
         return False
 
 
+def _resolve_daemon_python() -> str:
+    """Prefer pythonw.exe on Windows for windowless background daemon execution."""
+    exe = Path(sys.executable)
+    if os.name == "nt":
+        pyw = exe.with_name("pythonw.exe")
+        if pyw.is_file():
+            return str(pyw)
+    return str(exe)
+
+
+def _query_windows_task(task_name: str = WINDOWS_TASK_NAME) -> dict[str, Any]:
+    """Query Windows Scheduled Task metadata via schtasks /XML (fast, no elevation needed)."""
+    if os.name != "nt":
+        return {"supported": False, "installed": False, "task_name": task_name}
+    try:
+        res = subprocess.run(
+            ["schtasks", "/Query", "/TN", task_name, "/XML"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+    except Exception as exc:
+        return {"supported": True, "installed": False, "task_name": task_name, "error": str(exc)}
+    if res.returncode != 0 or not (res.stdout or "").strip():
+        return {"supported": True, "installed": False, "task_name": task_name}
+    command = ""
+    arguments = ""
+    try:
+        root = ET.fromstring(res.stdout.lstrip("\ufeff").strip())
+        for elem in root.iter():
+            tag = elem.tag.rsplit("}", 1)[-1]
+            if tag == "Command" and elem.text and not command:
+                command = elem.text.strip()
+            elif tag == "Arguments" and elem.text and not arguments:
+                arguments = elem.text.strip()
+    except Exception:
+        pass
+    return {
+        "supported": True,
+        "installed": True,
+        "task_name": task_name,
+        "command": command,
+        "arguments": arguments,
+    }
+
+
+def _windows_task_matches(bus_dir: Path, daemon_py: Path, task_info: dict[str, Any] | None = None) -> bool:
+    """True only if the registered Windows Scheduled Task targets this exact daemon script and bus_dir."""
+    info = task_info if task_info is not None else _query_windows_task()
+    if not info.get("installed"):
+        return False
+    args_norm = os.path.normcase(str(info.get("arguments") or "")).replace("/", "\\")
+    daemon_norm = os.path.normcase(str(daemon_py.resolve())).replace("/", "\\")
+    bus_norm = os.path.normcase(str(bus_dir.resolve())).replace("/", "\\")
+    return daemon_norm in args_norm and bus_norm in args_norm
+
+
+def _start_via_windows_task(bus_dir: Path, daemon_py: Path) -> bool:
+    if os.name != "nt" or os.environ.get("GEMINI_BRIDGE_NO_SCHTASKS") == "1":
+        return False
+    if not _windows_task_matches(bus_dir, daemon_py):
+        return False
+    try:
+        res = subprocess.run(
+            ["schtasks", "/Run", "/TN", WINDOWS_TASK_NAME],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def cmd_autostart(action: str, bus_dir: Path, cfg: dict[str, Any]) -> int:
+    if os.name != "nt":
+        print(json.dumps({"ok": False, "error": "Windows Task Scheduler autostart is only supported on Windows"}, ensure_ascii=False))
+        return 1
+    daemon_py = Path(__file__).resolve().parent / "bridge_daemon.py"
+    bus_resolved = bus_dir.resolve()
+    py_exe = _resolve_daemon_python()
+    ps_exe = shutil.which("pwsh") or "powershell"
+
+    if action == "status":
+        info = _query_windows_task()
+        info["matches_current"] = _windows_task_matches(bus_resolved, daemon_py, info)
+        info["daemon_alive"] = _daemon_alive(cfg)
+        info["expected_command"] = py_exe
+        info["expected_arguments"] = f'"{daemon_py}" --bus "{bus_resolved}"'
+        info["ok"] = True
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+
+    if action == "uninstall":
+        res = subprocess.run(
+            ["schtasks", "/Delete", "/TN", WINDOWS_TASK_NAME, "/F"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        existed = res.returncode == 0
+        print(json.dumps({
+            "ok": True,
+            "task_name": WINDOWS_TASK_NAME,
+            "removed": existed,
+            "note": "已移除开机自启计划任务" if existed else "未找到已注册的计划任务",
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    if action == "install":
+        def _ps_sq(val: str) -> str:
+            return val.replace("'", "''")
+
+        task_args = f'"{daemon_py}" --bus "{bus_resolved}"'
+        ps_script = (
+            "$ErrorActionPreference = 'Stop'; "
+            f"$action = New-ScheduledTaskAction -Execute '{_ps_sq(py_exe)}' -Argument '{_ps_sq(task_args)}' -WorkingDirectory '{_ps_sq(str(daemon_py.parent))}'; "
+            "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; "
+            "$principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited; "
+            "$settings = New-ScheduledTaskSettingsSet "
+            "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+            "-StartWhenAvailable -MultipleInstances IgnoreNew "
+            "-ExecutionTimeLimit ([TimeSpan]::Zero) "
+            "-RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); "
+            f"Register-ScheduledTask -TaskName '{_ps_sq(WINDOWS_TASK_NAME)}' "
+            "-Action $action -Trigger $trigger -Principal $principal -Settings $settings "
+            "-Description 'Gemini Bridge v2 local auto-relay daemon (127.0.0.1:18765)' -Force | Out-Null"
+        )
+        res = subprocess.run(
+            [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip()
+            print(json.dumps({"ok": False, "task_name": WINDOWS_TASK_NAME, "error": err}, ensure_ascii=False, indent=2))
+            return 1
+        info = _query_windows_task()
+        info["ok"] = True
+        info["matches_current"] = _windows_task_matches(bus_resolved, daemon_py, info)
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+
+    return 1
+
+
 def _ensure_daemon_up(bus_dir: Path, cfg: dict[str, Any]) -> bool:
-    """Start bridge_daemon.py detached in background if not already listening."""
+    """Start bridge_daemon.py detached in background if not already listening.
+
+    On Windows, prefers launching via the registered Windows Scheduled Task (`GeminiBridgeDaemon`)
+    when it matches this bus_dir/script so the daemon runs in Task Scheduler's lifecycle and
+    cannot be terminated when a short-lived caller Job Object closes.
+    """
     if _daemon_alive(cfg):
         return False
     daemon_py = Path(__file__).resolve().parent / "bridge_daemon.py"
     logs_dir = bus_dir / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
-    out_f = (logs_dir / "stdout.log").open("ab")
-    err_f = (logs_dir / "stderr.log").open("ab")
-    creationflags = 0
-    if os.name == "nt":
-        creationflags = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            | getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        )
-    try:
-        subprocess.Popen(
-            [sys.executable, str(daemon_py), "--bus", str(bus_dir)],
-            stdout=out_f,
-            stderr=err_f,
-            stdin=subprocess.DEVNULL,
-            creationflags=creationflags,
-            close_fds=True,
-        )
-    finally:
-        out_f.close()
-        err_f.close()
+
+    launched_via_task = _start_via_windows_task(bus_dir, daemon_py)
+    if not launched_via_task:
+        py_exe = _resolve_daemon_python()
+        out_f = (logs_dir / "stdout.log").open("ab")
+        err_f = (logs_dir / "stderr.log").open("ab")
+        try:
+            if os.name == "nt":
+                # Do NOT combine CREATE_NO_WINDOW with DETACHED_PROCESS (mutually exclusive Win32 flags).
+                base_flags = (
+                    getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                )
+                breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+                try:
+                    subprocess.Popen(
+                        [py_exe, str(daemon_py), "--bus", str(bus_dir)],
+                        stdout=out_f,
+                        stderr=err_f,
+                        stdin=subprocess.DEVNULL,
+                        creationflags=base_flags | breakaway,
+                        close_fds=True,
+                    )
+                except OSError:
+                    subprocess.Popen(
+                        [py_exe, str(daemon_py), "--bus", str(bus_dir)],
+                        stdout=out_f,
+                        stderr=err_f,
+                        stdin=subprocess.DEVNULL,
+                        creationflags=base_flags,
+                        close_fds=True,
+                    )
+            else:
+                subprocess.Popen(
+                    [py_exe, str(daemon_py), "--bus", str(bus_dir)],
+                    stdout=out_f,
+                    stderr=err_f,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+        finally:
+            out_f.close()
+            err_f.close()
 
     deadline = time.time() + 6.0
     while time.time() < deadline:
@@ -81,7 +277,7 @@ def _api(cfg: dict[str, Any], method: str, path: str, body: dict[str, Any] | Non
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with _urlopen_daemon(cfg, req, timeout=8) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
@@ -188,6 +384,7 @@ def cmd_send(args: argparse.Namespace, bus_dir: Path, cfg: dict[str, Any]) -> in
                             "target_dir": target_dir,
                             "completion_seq": res.get("completion_seq", 0),
                             "reason": "send_new_chain",
+                            "caller_conversation_id": (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip(),
                         },
                     )
                     res["ide_worker_conv_id"] = wres.get("conversation_id", "")
@@ -458,6 +655,8 @@ def main() -> int:
 
     sub.add_parser("up", help="Ensure daemon is running in background and print live status")
     sub.add_parser("down", help="Stop background daemon cleanly")
+    p_auto = sub.add_parser("autostart", help="Install, uninstall, or inspect Windows logon Scheduled Task persistence")
+    p_auto.add_argument("action", choices=["install", "uninstall", "status"])
     sub.add_parser("status", help="Show live daemon & extension status")
     p_wait = sub.add_parser("wait", help="Wait until the current bridge chain completes or pauses for human")
     p_wait.add_argument("--since-seq", type=int, default=None, help="Completion sequence number returned by send")
@@ -531,6 +730,9 @@ def main() -> int:
 
     if args.cmd == "down":
         return cmd_down(bus_dir, cfg)
+
+    if args.cmd == "autostart":
+        return cmd_autostart(args.action, bus_dir, cfg)
 
     if args.cmd == "watch":
         watch_ps1 = Path(__file__).resolve().parent / "watch_bridge.ps1"
